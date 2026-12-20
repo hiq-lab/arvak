@@ -58,7 +58,8 @@ impl Pass for BasicRouting {
         }
 
         for inst in ops {
-            if inst.qubits.len() == 2 {
+            // Barriers are not gates: they never need adjacent qubits.
+            if inst.qubits.len() == 2 && !inst.is_barrier() {
                 let q0 = inst.qubits[0];
                 let q1 = inst.qubits[1];
                 let p0 = layout.get_physical(q0).ok_or(CompileError::MissingLayout)?;
