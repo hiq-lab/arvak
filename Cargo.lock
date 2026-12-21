@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-aqt"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-braket"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-cudaq"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-ddsim"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-ibm"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-ionq"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-iqm"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-qdmi"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-quandela"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-quantinuum"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-scaleway"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-adapter-sim"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-auto"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-ir",
  "petgraph",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-bench"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-compile",
  "arvak-ir",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-cli"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "arvak-adapter-aqt",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-compile"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-ir",
  "arvak-qasm3",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-dashboard"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "arvak-adapter-sim",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-demos"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-compile",
  "arvak-hal",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-eval"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-compile",
  "arvak-hal",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-grpc"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "arvak-adapter-aqt",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-hal"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-ir",
  "async-trait",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-ir"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "criterion",
  "num-complex",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-python"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-adapter-aqt",
  "arvak-adapter-braket",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-qasm3"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-ir",
  "logos",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-qdmi"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-adapter-sim",
  "arvak-compile",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-qdmi-device"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-grpc",
  "arvak-qdmi",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-sched"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-hal",
  "arvak-ir",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-sim"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-ir",
  "rand 0.8.6",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "arvak-types"
-version = "2.2.1"
+version = "3.0.0"
 dependencies = [
  "arvak-ir",
  "proptest",

@@ -5,6 +5,216 @@ All notable changes to Arvak will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-21
+
+A correctness release. Every framework integration is now tested against the
+framework's own simulator, the core gained an independent differential and
+regression harness, and QDMI support was brought in line with the QDMI 1.3/1.4
+specification. Upgrading from 2.x: see
+[docs/migration/3.0.0.md](docs/migration/3.0.0.md).
+
+### Added
+
+- **QECX import/export: interoperability with Haiqu's QEC Exchange format**
+  (`arvak.integrations.qecx`, extra `arvak[qecx]`, python-qecx >= 0.1.1,
+  Python >= 3.12). Load QECX files (JSON, ZIP, `$ref`) into an immutable
+  `QecxCode`, export them back losslessly, author new codes with
+  `QecxCode.from_stabilizers`, build any operation variant as an
+  `arvak.Circuit` (`operation_circuit`), build memory experiments with
+  detector bookkeeping (`syndrome_circuit`), find SWAP-free placements on a
+  coupling map (`embed`, `placements`; the d=3 surface code fits IQM Garnet in
+  exactly 4 placements), calibrated `NoiseModel`s, and Stim export with
+  detectors plus PyMatching decoding (`to_stim`, `logical_error_rate`). This is
+  file-format interoperability; there is no runtime connection to Haiqu's
+  platform. Guide: [docs/qecx.md](docs/qecx.md).
+- **QDMI 1.4 throughout**: the `system-qdmi` client in `arvak-adapter-qdmi`
+  now speaks the QDMI 1.4 client ABI (`set_programs`, indexed
+  `get_results`), with `qdmi-client-v1-3` for 1.3 drivers. Verified against
+  MQT Core's real QDMI drivers v3.12.0 (QDMI 1.4) and v3.7.0 (QDMI 1.3) with
+  DDSIM, alongside the `arvak-qdmi` loader (1.4 with 1.2/1.3 fallback) and the
+  exported `arvak-qdmi-device`.
+- `arvak-qdmi`: typed `histogram()`, `program_histogram()`,
+  `program_shots()`, `site_indices()`, `coupling_edges()`,
+  `operation_names()`, `query_device_property_into`, `DeviceJob::wait_for(Duration)`,
+  `CHILDDEVICE` and the enum `*_MAX` bounds.
+- `arvak.compile_with_layout(...)` returns `(circuit, initial_layout,
+  final_layout)`; `BasisGates.eagle()` and `BasisGates.neutral_atom()`.
+- `arvak.__version__` is set from the package metadata.
+- QASM3 importer: user `gate` definitions are inlined (parameters, nesting,
+  recursion guard); exact definitions for `u1`, `u2`, `cu`, `cu1`, `cu3`,
+  `cs`, `csdg`, `csx`, `ccz`, `rzx`, `dcx`; OpenQASM 2 `qreg`/`creg`;
+  multi-qubit gates broadcast over registers (`cx a, b;`); constant
+  `sin`/`cos`/`sqrt`/... and `**` are evaluated.
+- Simulator: kernels for CRx, CRy, RXX, RYY, RZZ, ECR and custom gates that
+  carry a matrix.
+- Qiskit: `ArvakBackend` exposes `target`, `operation_names`, `operations`,
+  `instructions`, `instruction_durations`, `dt`, `dtm` and `meas_map`, so
+  `qiskit.transpile(qc, backend=arvak_backend)` and
+  `generate_preset_pass_manager` work.
+- Qrisp: `ArvakBackendClient` implements the Qrisp 0.9 `Backend` API
+  (`run`/`run_async`, batches, per-circuit shots, Jasp `backend_sampler`);
+  new `qrisp_to_qasm3`.
+- PennyLane: shot vectors, parameter broadcasting, mid-circuit measurements
+  (`qml.measure`, `qml.cond`, `reset=True`) via deferred measurement;
+  `arvak_to_qfunc`; `wire_labels=` on `pennylane_to_arvak`.
+- Cirq: `ArvakSampler(seed=...)`; optional `qubits=` mapping on
+  `cirq_to_arvak`/`arvak_to_cirq`.
+
+### Fixed
+
+- **Simulator measured every clbit from the final state**: mid-circuit
+  measurement, measure-reset-measure and measure-then-gate gave wrong counts,
+  and so did routed circuits in which the router placed SWAPs after a
+  measurement. The simulator now runs per-shot trajectories when a
+  measurement is not terminal or a reset is present, and only simulates the
+  qubits a circuit uses (wide routed circuits run in seconds).
+- **SABRE routing** reordered measurements writing the same clbit and let 2q
+  gates overtake earlier measurements on their qubits; `measure_all` on 3+
+  qubits failed to route at optimization level >= 1. Barriers on 3+ qubits and
+  the 1q ops behind them are kept (#59, regression-tested).
+- **Classically conditioned gates** were silently executed unconditionally
+  (no clbit edges in the DAG, condition dropped by basis translation, written
+  unconditionally by both emitters). They are now rejected (see Breaking).
+- `CircuitDag::substitute_node` appended the replacement at the end of the
+  circuit instead of in place.
+- QASM3 emitter dropped the global phase; it now emits `gphase(θ)`, so
+  `emit(parse(emit(c)))` is a fixed point together with program-order
+  `topological_ops`.
+- `VerifyCompilation` accepted any diagonal error (computational-basis inputs
+  with independent phases); it now uses dense random inputs with one shared
+  phase and checks that ancillas return to |0>.
+- Single-qubit resynthesis left `ry(4.2e-8)` behind for identity products.
+- A Rust panic aborted the Python interpreter (release profile used
+  `panic = "abort"`); invalid `CouplingMap.from_edge_list` edges aborted the
+  process.
+- **QDMI loader**: dropping one handle finalized the device under other live
+  handles (now exactly-once initialize/finalize per device image);
+  `DURATIONUNIT` was ignored, so durations and T1/T2 from `ns` devices were
+  off by 1e9; job-wait timeouts are seconds, as in the spec; two-phase
+  property reads are bounded and retried.
+- **arvak-qdmi-device**: null out-pointers segfaulted; operation arities were
+  wrong for `cy`/`ch`/`crx`/`cry`/`crz`/`cp`/`ryy`/`rxx`/`rzz`/`prx`;
+  re-initialize after finalize stayed in BADSTATE; result formats, error codes
+  and the session state machine now follow the QDMI 1.3/1.4 headers.
+- **arvak-adapter-qdmi** `system-qdmi` did not compile and declared the QDMI
+  1.2 client ABI.
+- Qiskit: conversion failed on every gate outside Arvak's builtin set (`cs`,
+  `cu`, `mcx`, `UnitaryGate`, `initialize`, `PauliEvolutionGate`, custom
+  gates, ...); these are now lowered with Qiskit's basis translator. Lowering
+  `mcx` no longer borrows dirty qubits as clean ancillas. A user gate that
+  shares the name of a native gate (`iswap`, `rzz`, `ecr`, ...) is converted
+  through its own definition instead of silently becoming the standard gate.
+  The global phase is carried. Arvak's emitted gate definitions map back to
+  Qiskit's standard gate classes. Counts for several classical registers use
+  Qiskit's space-separated format. `shots` accepts numpy integers.
+  `get_backend(backend.name)` round-trips for the simulator.
+- Qrisp: the `r` gate converted to a different unitary than Qrisp
+  simulates; several distinct global phases failed to parse; `backend.name`
+  was overwritten; `shots` accepts numpy integers.
+- PennyLane: circuits with `PhaseShift` (QFT, `MultiControlledX`,
+  `QubitUnitary`, ...) were rejected; Hermitian and other non-Pauli
+  expectation values were silently wrong (upstream PennyLane issue, worked
+  around); `qml.probs()`/`qml.counts()` without wires failed;
+  `arvak_to_pennylane` could not parse Arvak's own emitter output and dropped
+  mid-circuit measurements; the `eval()`-based parameter parser is replaced by
+  an AST evaluator.
+- Cirq: `invert_mask` was ignored; `repetitions=0` raised; unresolved
+  parameters and classically controlled ops gave confusing errors; shots came
+  back grouped by outcome; QASM angles lost ~1e-10 per rotation;
+  `PhasedXPowGate` (`u2`), barriers, delays and IQM `prx` failed to convert.
+
+### Changed
+
+- Release profile builds with `panic = "unwind"`.
+- `ArvakBackend.backend_version` comes from the package version.
+- The `qrisp` extra requires `qrisp>=0.9`; the Cirq integration declares
+  `cirq-core` and `ply` (needed by Cirq's QASM importer) instead of the full
+  `cirq` metapackage.
+- CI: the Python job runs on Python 3.12 with every framework oracle
+  installed and fails if one is missing instead of skipping; it now also runs
+  the core differential and 3.0 regression suites. The nightly DDSIM job also
+  runs `ddsim_e2e`, `loader_lifecycle` and `loader_robustness`.
+
+### Deprecated
+
+- `arvak.integrations.cirq.ArvakEngine` (ignores `processor_id`, only wraps
+  `ArvakSampler`); use `ArvakSampler(backend_name)`. Removal in 4.0.
+
+### Removed
+
+- Unused pre-2.0 leftovers in `arvak.integrations.qiskit.backend`:
+  `HalValidationResult`, `HalAvailability` and the private `_AQT_*`,
+  `_IONQ_*`, `_QUANTINUUM_*`, `_IBM_*` URL, `_SCALEWAY_*` and `_USER_AGENT`
+  constants.
+
+### Breaking
+
+Rust:
+
+- `CircuitDag::apply` rejects classically conditioned gates with
+  `IrError::UnsupportedCondition` (new variant); both emitters refuse them.
+- `topological_ops` returns program order (lowest-index Kahn sort) instead of
+  petgraph DFS order; independent ops may come out in a different, valid
+  order, and emitted QASM follows source order.
+- QASM3 parser: mismatched `c = measure q` sizes, symbolic `gphase` and
+  duplicate register declarations are errors (they were silently
+  mis-lowered).
+- QASM3 emitter writes `gphase(θ);` for a non-zero global phase and folds
+  constant expressions to literals.
+- `arvak-qdmi`: `DeviceCapabilities` gains the public field
+  `duration_unit: Option<String>` (struct literals break); durations from
+  `ns` devices change by 1e-9 (now correct); `DeviceJob::wait(timeout)` is in
+  seconds.
+- `arvak-qdmi-device` C ABI: `session_free`/`job_free` return `void`;
+  `job_wait` timeout in seconds; `HISTKEYS` comma-separated; `SHOTS` returns
+  NOTSUPPORTED; a too-small buffer and out-of-range enums return
+  INVALIDARGUMENT; queries and job creation before `session_init` and
+  `get_results` before DONE return BADSTATE; `VERSION` reports the crate
+  version.
+- `arvak-adapter-qdmi` `system-qdmi` targets the QDMI 1.4 client ABI
+  (`qdmi-client-v1-3` for older drivers); the driver is linked via
+  `QDMI_LIB_NAME`/`QDMI_LIB_DIR` in `build.rs` instead of
+  `#[link(name = "qdmi")]`.
+
+Python:
+
+- `arvak.compile`/`compile_with_layout` raise `ValueError` for
+  `optimization_level > 3` (it was clamped to 3).
+- `CouplingMap.from_edge_list` raises `ValueError` for out-of-range edges.
+- `pulser_to_arvak` raises `NotImplementedError` instead of returning an empty
+  circuit.
+- Simulator results change for circuits with mid-circuit measurement or reset
+  (they were wrong); more than 26 active qubits raise an error.
+- Qiskit: `ArvakResult.get_counts(i)` raises `IndexError` for an
+  out-of-range index (it returned circuit 0) and `KeyError` for an unknown
+  name; invalid `shots` raise `ValueError`; counts for several classical
+  registers are space-separated (`'01 0'`); conversion errors are
+  `QiskitConversionError` (a `ValueError` and `RuntimeError`).
+- Qrisp: requires `qrisp>=0.9`; a circuit without measurements returns
+  all-zero clbits (or `''`) instead of the full qubit register.
+- PennyLane: device `shots` of 0, negative, float, bool or str raise
+  `ValueError` (0 silently became 1024); `arvak_to_pennylane` turns a
+  measurement followed by more gates into `qml.measure`.
+- Cirq: measurement arrays are `int8` (were `uint8`); shot order is shuffled
+  instead of grouped by outcome; `arvak_to_cirq` drops barriers and delays.
+
+### Tests
+
+- About 2,600 new tests. Framework suites, each using the framework's own
+  simulator as oracle: Qiskit (Aer/`Operator`, 600 tests), Qrisp (402),
+  PennyLane (496), Cirq (737), each covering every
+  standard gate with random angles, multi-controlled gates, barriers,
+  mid-circuit measurement/reset, register bit order, round trips, and
+  compiles on linear, grid, IQM Garnet-like and heavy-hex maps at levels 0-3.
+- Core: correctness harness, Qiskit differential tests
+  (`test_core_differential.py`), `test_core_regressions_3_0.py`, SABRE
+  clbit-order regression tests, proptest and QASM round-trip fuzzing.
+- QECX: 636 tests (Stim as the semantic oracle, networkx for placement
+  counts, executed documentation).
+- QDMI: 244 tests against the real MQT DDSIM device for QDMI 1.4 and 1.3
+  (loader, exported device against a live gRPC server, both adapter ABIs
+  against MQT Core's real drivers).
+
 ## [2.2.1] - 2026-07-12
 
 ### Fixed
@@ -1132,6 +1342,7 @@ If upgrading from development versions:
 
 ---
 
+[3.0.0]: https://github.com/hiq-lab/arvak/releases/tag/v3.0.0
 [2.0.0]: https://github.com/hiq-lab/arvak/releases/tag/v2.0.0
 [1.10.0]: https://github.com/hiq-lab/arvak/releases/tag/v1.10.0
 [1.9.2]: https://github.com/hiq-lab/arvak/releases/tag/v1.9.2
