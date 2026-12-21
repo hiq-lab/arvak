@@ -1031,18 +1031,16 @@ class TestCompileOracle:
 
 
 # ---------------------------------------------------------------------------
-# Known core bugs (Rust simulator) — strict xfails
+# Core regressions. These were strict xfails for core bugs that 3.0 fixed:
+# measure_all routing (Unroll3q now splits multi-qubit measures), the
+# stdgates/qelib1 prelude, and mid-circuit measurement in the simulator.
+# Only CREG_COLLAPSE remains a known core limitation.
 # ---------------------------------------------------------------------------
-
-MEASURE_ALL_ROUTING = ("core: SabreRouting rejects the multi-qubit measure "
-                       "emitted by Circuit.measure_all() (>=3 qubits) at "
-                       "optimization_level >= 1")
 
 
 class TestCoreMeasureAllRouting:
 
-    @pytest.mark.xfail(strict=True, raises=RuntimeError, reason=MEASURE_ALL_ROUTING)
-    @pytest.mark.parametrize("level", [1, 2, 3])
+    @pytest.mark.parametrize("level", [0, 1, 2, 3])
     def test_measure_all_routes(self, level):
         q = cirq.LineQubit.range(3)
         a = cirq_to_arvak(cirq.Circuit(cirq.H(q[0]), cirq.CNOT(q[0], q[2])), qubits=q)
@@ -1055,13 +1053,8 @@ class TestCoreMeasureAllRouting:
         _assert_exact_dist_equal({'000': 0.5, '101': 0.5}, dist)
 
 
-PARSER_STDGATES = ("core: QASM3 parser lacks stdgates.inc gates u1/u2/cu1/cu3/cu "
-                   "(cirq emits u2; the cirq converter rewrites it to u3)")
-
-
 class TestCoreParserStdgates:
 
-    @pytest.mark.xfail(strict=True, raises=RuntimeError, reason=PARSER_STDGATES)
     @pytest.mark.parametrize("stmt", ["u1(0.1) q[0];", "u2(0.1, 0.2) q[0];",
                                       "cu1(0.1) q[0], q[1];",
                                       "cu3(0.1, 0.2, 0.3) q[0], q[1];",
@@ -1095,13 +1088,8 @@ class TestCoreClassicalRegisters:
         assert "alpha" in out and "beta" in out
 
 
-SIM_MIDCIRCUIT = ("core: statevector sim samples the final state and ignores "
-                  "mid-circuit measurement semantics (gates/reset after measure)")
-
-
 class TestCoreSimMidCircuit:
 
-    @pytest.mark.xfail(strict=True, reason=SIM_MIDCIRCUIT)
     def test_gate_after_measure(self):
         q = cirq.LineQubit(0)
         c = cirq.Circuit(cirq.X(q), cirq.measure(q, key='a'), cirq.X(q),
@@ -1109,14 +1097,12 @@ class TestCoreSimMidCircuit:
         # a=1, b=0 -> c[0]=1, c[1]=0 -> bitstring "01"
         assert arvak.run_sim(cirq_to_arvak(c), 50) == {"01": 50}
 
-    @pytest.mark.xfail(strict=True, reason=SIM_MIDCIRCUIT)
     def test_measure_reset_measure(self):
         q = cirq.LineQubit(0)
         c = cirq.Circuit(cirq.X(q), cirq.measure(q, key='a'), cirq.reset(q),
                          cirq.measure(q, key='b'))
         assert arvak.run_sim(cirq_to_arvak(c), 50) == {"01": 50}
 
-    @pytest.mark.xfail(strict=True, reason=SIM_MIDCIRCUIT)
     def test_compiled_level0_circuit_on_arvak_sim(self):
         """Routing at level 0 measures early and keeps SWAPping through the
         measured qubit; Cirq confirms the compiled circuit is correct, but

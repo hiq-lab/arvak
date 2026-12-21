@@ -618,11 +618,6 @@ class TestMeasurementSemantics:
         qc.measure(1, 1)
         assert ArvakBackendClient("sim").run(qc, shots=10) == {"11": 10}
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="core: simulator reads mid-circuit measurements from the final "
-        "state (adapters/arvak-adapter-sim clbit_readout)",
-    )
     def test_mid_circuit_measure_then_reset(self):
         _quiet()
         qc = QuantumCircuit(1, 2)
@@ -633,11 +628,6 @@ class TestMeasurementSemantics:
         assert exact_probs(qc) == {"01": 1.0}
         assert ArvakBackendClient("sim").run(qc, shots=10) == {"01": 10}
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="core: simulator reads mid-circuit measurements from the final "
-        "state (adapters/arvak-adapter-sim clbit_readout)",
-    )
     def test_mid_circuit_measure_then_flip(self):
         _quiet()
         qc = QuantumCircuit(1, 2)
@@ -648,11 +638,6 @@ class TestMeasurementSemantics:
         assert exact_probs(qc) == {"01": 1.0}
         assert ArvakBackendClient("sim").run(qc, shots=10) == {"01": 10}
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="core: simulator reads mid-circuit measurements from the final "
-        "state (adapters/arvak-adapter-sim clbit_readout)",
-    )
     def test_mid_circuit_measure_collapses_superposition(self):
         """h; measure -> c0; h; measure -> c1 gives uniform 4 outcomes."""
         _quiet()
@@ -857,23 +842,6 @@ def _compile(qc: QuantumCircuit, topology: str, level: int, basis: str):
     )
 
 
-def _has_post_measurement_ops(qasm: str) -> bool:
-    """True if any physical qubit is acted on after being measured."""
-    import re
-
-    measured: set[str] = set()
-    for line in qasm.splitlines():
-        m = re.match(r"\s*\w+\[\d+\]\s*=\s*measure\s+(q\[\d+\])", line)
-        if m:
-            measured.add(m.group(1))
-            continue
-        if line.lstrip().startswith(("gate ", "barrier")):
-            continue
-        if measured & set(re.findall(r"q\[\d+\]", line)):
-            return True
-    return False
-
-
 class TestCompile:
     @pytest.mark.parametrize("topology", sorted(TOPOLOGIES))
     @pytest.mark.parametrize("level", [0, 1, 2, 3])
@@ -899,9 +867,8 @@ class TestCompile:
         rng = random.Random(SEED + 4000 + level)
         qc = measure_all(random_qrisp_circuit(rng, 4, 15))
         compiled = _compile(qc, "garnet20", level, "iqm")
-        if _has_post_measurement_ops(arvak.to_qasm(compiled)):
-            pytest.xfail("core: simulator reads mid-circuit measurements from the "
-                         "final state (see test_terminal_measurements_compiled_on_arvak_sim)")
+        # Since 3.0 the sim collapses at measurements, so circuits where
+        # routing left gates after a measurement are compared as well.
         counts = arvak.run_sim(compiled, SHOTS)
         assert_same_distribution(
             exact_probs(qc), {k: v / SHOTS for k, v in counts.items()}, f"garnet o{level}"
@@ -923,14 +890,10 @@ class TestCompile:
         )
         assert exact_probs(arvak_to_qrisp(compiled)) == {"101": 1.0}
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="core: simulator reads mid-circuit measurements from the final "
-        "state; routing reuses measured qubits as SWAP intermediaries",
-    )
     def test_terminal_measurements_compiled_on_arvak_sim(self):
-        """... but Arvak's simulator reads c[1] from the *final* state of the
-        physical qubit, i.e. after the SWAP, and reports '111'."""
+        """... and Arvak's simulator, which collapses at each measurement
+        since 3.0, reports it correctly (it used to read c[1] after the SWAP
+        and report '111')."""
         _quiet()
         qc = QuantumCircuit(3, 3)
         qc.x(2)

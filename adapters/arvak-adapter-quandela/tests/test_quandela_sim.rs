@@ -5,8 +5,10 @@
 //!
 //! Requires:
 //!   PCVL_CLOUD_TOKEN  — Quandela cloud token (or the key file)
+//!   perceval          — importable by the bridge interpreter
+//!                       (`QUANDELA_PYTHON`, default `python3`)
 //!
-//! Skipped automatically when the token is not present.
+//! Skipped automatically when either is missing.
 
 use std::time::Duration;
 
@@ -25,6 +27,17 @@ fn token_available() -> bool {
         .unwrap_or_default()
         .join(".openclaw/credentials/quandela/cloud.key");
     keyfile.exists() && std::fs::read_to_string(keyfile).is_ok_and(|s| !s.trim().is_empty())
+}
+
+/// The adapter shells out to `perceval_bridge.py`; without an importable
+/// `perceval` every submit fails, which is an environment gap, not an
+/// adapter bug.
+fn perceval_available() -> bool {
+    let python = std::env::var("QUANDELA_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    std::process::Command::new(python)
+        .args(["-c", "import perceval"])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 async fn poll_until_done(
@@ -52,6 +65,10 @@ async fn poll_until_done(
 async fn test_bell_state_sim_ascella() {
     if !token_available() {
         eprintln!("SKIP: PCVL_CLOUD_TOKEN not set");
+        return;
+    }
+    if !perceval_available() {
+        eprintln!("SKIP: perceval is not importable by the bridge interpreter");
         return;
     }
 

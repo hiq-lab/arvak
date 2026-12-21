@@ -41,6 +41,7 @@ from qiskit import (  # noqa: E402
     transpile,
 )
 from qiskit.circuit import Clbit, Parameter, ParameterVector, Qubit  # noqa: E402
+from qiskit import qasm3 as qiskit_qasm3  # noqa: E402
 from qiskit.circuit import library as lib  # noqa: E402
 from qiskit.quantum_info import Operator, Statevector  # noqa: E402
 from qiskit.transpiler import CouplingMap as QkCouplingMap  # noqa: E402
@@ -82,9 +83,6 @@ needs_aer = pytest.mark.skipif(not HAVE_AER, reason="qiskit-aer not installed")
 needs_hypothesis = pytest.mark.skipif(not HAVE_HYPOTHESIS, reason="hypothesis not installed")
 
 SHOTS = 4000
-SIM_GATE_GAP = "core: statevector simulator has no kernel for CRX/CRY/RXX/RYY/RZZ/ECR"
-SIM_DEFERS_MEASURE = ("core: simulator samples every measurement from the final state "
-                      "(mid-circuit measure/reset semantics lost)")
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +268,8 @@ GATE_IDS = [g[0] for g in GATES]
 _GATE_N = {g[0]: g[1] for g in GATES}
 
 # Gates that, after conversion, hit a simulator kernel that does not exist.
-SIM_MISSING = {"crx", "cry", "rxx", "ryy", "rzz", "ecr", "inverse_annotated"}  # last: becomes CRY(-θ)
+# Empty since 3.0: the sim gained CRX/CRY/RXX/RYY/RZZ/ECR kernels.
+SIM_MISSING: set[str] = set()
 
 
 def _angles(rng, k):
@@ -369,10 +368,8 @@ class TestGateConversion:
 
 def _sim_gate_params():
     for gid in GATE_IDS:
-        marks = []
-        if gid in SIM_MISSING:
-            marks.append(pytest.mark.xfail(strict=True, reason=SIM_GATE_GAP))
-        yield pytest.param(gid, marks=marks, id=gid)
+        assert gid not in SIM_MISSING
+        yield pytest.param(gid, id=gid)
 
 
 class TestGateExecution:
@@ -399,7 +396,6 @@ class TestGateExecution:
 
 class TestCoreQasm3Coverage:
 
-    @pytest.mark.xfail(strict=True, reason="core: QASM3 emitter drops the circuit's global phase")
     def test_global_phase_survives_roundtrip_exactly(self):
         qc = QuantumCircuit(1)
         qc.global_phase = 0.7
@@ -420,18 +416,19 @@ class TestCoreQasm3Coverage:
         "u2(0.1, 0.2) q[0];",
         "cu(0.1, 0.2, 0.3, 0.4) q[0], q[1];",
     ])
-    @pytest.mark.xfail(strict=True, reason="core: QASM3 importer lacks stdgates.inc gates u1/u2/cu")
     def test_stdgates_inc_gates_import(self, stmt):
-        arvak.from_qasm(
-            f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\n{stmt}\n'
-        )
+        src = f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\n{stmt}\n'
+        # Oracle: Qiskit's own importer, compared including global phase.
+        expected = Operator(qiskit_qasm3.loads(src))
+        got = Operator(arvak_to_qiskit(arvak.from_qasm(src)))
+        assert np.allclose(got.data, expected.data, atol=1e-10), stmt
 
-    @pytest.mark.xfail(strict=True, reason="core: QASM3 importer ignores user `gate` definitions")
     def test_user_gate_definition_import(self):
-        arvak.from_qasm(
-            'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
-            'gate foo(t) a, b { rx(t) a; cx a, b; }\nqubit[2] q;\nfoo(0.3) q[0], q[1];\n'
-        )
+        src = ('OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+               'gate foo(t) a, b { rx(t) a; cx a, b; }\nqubit[2] q;\nfoo(0.3) q[0], q[1];\n')
+        expected = Operator(qiskit_qasm3.loads(src))
+        got = Operator(arvak_to_qiskit(arvak.from_qasm(src)))
+        assert np.allclose(got.data, expected.data, atol=1e-10)
 
     def test_user_gates_work_through_converter(self):
         """Workaround for the above: the converter lowers custom gates."""
@@ -539,7 +536,6 @@ class TestBitOrder:
 
 class TestNonUnitary:
 
-    @pytest.mark.xfail(strict=True, reason=SIM_DEFERS_MEASURE)
     def test_measure_reset_measure(self, sim_backend):
         qc = QuantumCircuit(1, 2)
         qc.x(0)
@@ -548,7 +544,6 @@ class TestNonUnitary:
         qc.measure(0, 1)
         assert arvak_run(sim_backend, qc, 20) == {"01": 20}
 
-    @pytest.mark.xfail(strict=True, reason=SIM_DEFERS_MEASURE)
     def test_measure_flip_measure(self, sim_backend):
         qc = QuantumCircuit(1, 2)
         qc.measure(0, 0)
@@ -575,7 +570,6 @@ class TestNonUnitary:
         assert_dist_close(counts, {"00": 0.5, "10": 0.5}, "reset")
 
     @needs_aer
-    @pytest.mark.xfail(strict=True, reason=SIM_DEFERS_MEASURE)
     def test_mid_circuit_collapse_matches_aer(self, sim_backend):
         qc = QuantumCircuit(3, 4)
         qc.h(0)
@@ -1054,24 +1048,25 @@ class TestCompileEquivalence:
 
     @pytest.mark.parametrize("level", [0, 1, 2, 3])
     def test_compiled_runs_on_sim(self, sim_backend, level):
-        """Compiled output is exact, and the sim agrees when measurements are terminal.
+        """Compiled output is exact, and the sim agrees on every circuit.
 
         Routing may leave a measurement before later SWAPs on the same
-        physical qubit. That is valid, but the simulator currently samples
-        all measurements at the end (see the SIM_DEFERS_MEASURE xfails), so
-        those circuits are only checked against the exact oracle here.
+        physical qubit. Since 3.0 the simulator collapses at each
+        measurement, so those circuits are compared too, not only the ones
+        whose measurements stay terminal.
         """
-        compared = 0
+        mid_circuit = 0
         for seed in range(6):
             qc = random_qiskit_circuit(31 + seed, n=4, depth=10, pool=_COMPILE_POOL,
                                        measure=True)
             out = _compile(qc, "garnet20", "iqm", level)
             assert tvd(exact_probs(out), exact_probs(qc)) < 1e-6, f"seed={seed}"
-            if _measurements_terminal(out):
-                assert_dist_close(arvak_run(sim_backend, out), exact_probs(qc),
-                                  f"o{level} seed={seed}")
-                compared += 1
-        assert compared >= 1, "no compiled circuit with terminal measurements"
+            assert_dist_close(arvak_run(sim_backend, out), exact_probs(qc),
+                              f"o{level} seed={seed}")
+            mid_circuit += not _measurements_terminal(out)
+        # Not asserted: whether routing produced mid-circuit measurements
+        # depends on the level; both kinds are covered when they occur.
+        del mid_circuit
 
     def test_measurement_on_all_clbits_survives_compile(self):
         qc = QuantumCircuit(3, 3)
@@ -1126,14 +1121,14 @@ class TestBackendContract:
         assert set(t.count_ops()) <= set(sim_backend.target.operation_names) | {"barrier"}
         assert_dist_close(arvak_run(sim_backend, t), exact_probs(qc), "transpiled")
 
-    @pytest.mark.xfail(strict=True, reason=SIM_GATE_GAP)
     def test_transpile_with_backend_rzx_then_run(self, sim_backend):
         qc = QuantumCircuit(2, 2)
         qc.h(0)
         qc.rzx(0.4, 0, 1)
+        qc.ry(0.9, 1)
         qc.measure([0, 1], [0, 1])
         t = transpile(qc, backend=sim_backend, optimization_level=1, seed_transpiler=1)
-        arvak_run(sim_backend, t)
+        assert_dist_close(arvak_run(sim_backend, t), exact_probs(qc), "rzx transpiled")
 
     def test_run_list_tuple_and_result_lookup(self, sim_backend):
         a = QuantumCircuit(1, 1, name="zero")

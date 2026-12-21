@@ -424,10 +424,8 @@ class TestArvakToPennyLane:
         circuit = arvak.from_qasm(f"OPENQASM 3.0;\nqubit[2] q;\n{src}")
         assert equal_up_to_phase(qiskit_matrix(circuit), arvak_matrix(circuit))
 
-    @pytest.mark.xfail(strict=True, reason="core: QASM3 parser rejects constant "
-                       "math-function arguments (sin(0.3) -> 'Cannot evaluate "
-                       "function sin with symbolic arguments')")
     def test_constant_math_function_in_arvak_parser(self):
+        """Regression (fixed in 3.0): constant math-function arguments."""
         c = arvak.from_qasm("OPENQASM 3.0;\nqubit[1] q;\nry(sin(0.3)) q[0];")
         assert equal_up_to_phase(qml.matrix(qml.RY(math.sin(0.3), 0)), arvak_matrix(c))
 
@@ -444,9 +442,13 @@ class TestArvakToPennyLane:
         assert np.isclose(result[0], -math.cos(0.1))
 
     def test_nested_parentheses_regression(self):
-        c = arvak.from_qasm("OPENQASM 3.0;\nqubit[1] q;\nrz(-(pi/2+0.1)) q[0];")
+        # Since 3.0 the emitter folds constant expressions to literals, so a
+        # symbolic angle is needed to make it emit nested parentheses.
+        c = arvak.from_qasm("OPENQASM 3.0;\nqubit[1] q;\nrz(-((t/2)+0.1)) q[0];")
         assert "(((" in arvak.to_qasm(c)
-        assert equal_up_to_phase(qml.matrix(qml.RZ(-(np.pi / 2 + 0.1), wires=0)), arvak_matrix(c))
+        qf = arvak_to_qfunc(c, parameters={"t": np.pi})
+        assert equal_up_to_phase(qml.matrix(qml.RZ(-(np.pi / 2 + 0.1), wires=0)),
+                                 qml.matrix(qf, wire_order=[0])())
 
     def test_symbolic_parameter_binding(self):
         c = arvak.from_qasm("OPENQASM 3.0;\nqubit[1] q;\nrx(theta) q[0];")
@@ -1119,10 +1121,8 @@ class TestCompileEquivalence:
             got = compiled_clbit_probs(compiled)
             assert np.allclose(got, exact_probs(ops, [0, 1, 2]), atol=1e-7), level
 
-    @pytest.mark.xfail(strict=True, reason="core: sim reads mid-circuit-measured "
-                       "qubits from the final state (no collapse), so routed "
-                       "circuits with SWAPs after a measurement return wrong counts")
     def test_sim_counts_after_routing_with_measure_then_swap(self):
+        """Regression (fixed in 3.0): the sim collapses at measurements."""
         ops = [qml.RY(0.3, 2), qml.CNOT([2, 3]), qml.Hadamard(0), qml.CNOT([0, 1])]
         circuit = pennylane_to_arvak(unitary_tape(ops), wire_labels=range(4))
         compiled = arvak.compile(circuit, coupling_map=arvak.CouplingMap.linear(4),
@@ -1130,7 +1130,7 @@ class TestCompileEquivalence:
         # the compiled circuit itself is correct …
         want = exact_probs(ops, [0, 1, 2, 3])
         assert np.allclose(compiled_clbit_probs(compiled), want, atol=1e-7)
-        # … but the simulator mis-reports it
+        # … and the simulator reports it correctly
         shots = 8000
         got = counts_to_probs(arvak.run_sim(compiled, shots), 4, shots)
         assert tvd(got, want) < 0.05
@@ -1150,10 +1150,8 @@ class TestNativeMidCircuitExport:
         # clbit 0 = final value of wire 0, which reset forces to 0
         assert all(bits[-1] == "0" for bits in counts)
 
-    @pytest.mark.xfail(strict=True, reason="core: sim does not collapse on "
-                       "mid-circuit measurement; measured clbit reports the "
-                       "qubit's final value")
     def test_mid_circuit_measure_value_on_sim(self):
+        """Regression (fixed in 3.0): the sim collapses at measurements."""
         tape = unitary_tape([qml.PauliX(0), qml.ops.MidMeasure(0), qml.PauliX(0)])
         c = pennylane_to_arvak(tape)
         # c[1] (mid-circuit) must be 1, c[0] (final) must be 0 → "10"
