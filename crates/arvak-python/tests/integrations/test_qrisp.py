@@ -355,6 +355,49 @@ class TestQrispHighLevelAPI:
 
         assert sum(counts.values()) == DEFAULT_SHOTS
 
+    def test_run_circuit_with_global_phase(self):
+        """Qrisp exports gphase as `gate gphase q0 { }` + `gphase q[i];`.
+        That used to fail with 'Unknown gate: gphase'."""
+        from arvak.integrations.qrisp import ArvakBackendClient
+
+        qc = QuantumCircuit(2, 2)
+        qc.h(0)
+        qc.gphase(0.5, 0)
+        qc.cx(0, 1)
+        qc.measure([0, 1], [0, 1])
+
+        counts = ArvakBackendClient('sim').run(qc, 200)
+
+        assert set(counts) <= {'00', '11'}
+        assert sum(counts.values()) == 200
+
+    def test_qaoa_maxcut_runs(self):
+        """Qrisp's QAOA circuits contain a global phase; QAOA through the
+        Arvak backend must run end to end."""
+        nx = pytest.importorskip('networkx')
+        from qrisp.qaoa import (
+            QAOAProblem,
+            RX_mixer,
+            create_maxcut_cl_cost_function,
+            create_maxcut_cost_operator,
+        )
+        from arvak.integrations.qrisp import ArvakBackendClient
+
+        G = nx.cycle_graph(4)
+        problem = QAOAProblem(
+            create_maxcut_cost_operator(G),
+            RX_mixer,
+            create_maxcut_cl_cost_function(G),
+        )
+        result = problem.run(
+            QuantumVariable(4),
+            depth=1,
+            max_iter=5,
+            mes_kwargs={'backend': ArvakBackendClient('sim'), 'shots': 500},
+        )
+
+        assert abs(sum(result.values()) - 1.0) < 1e-9
+
 
 class TestQrispBackendRegistry:
     """Tests for the HAL-registry-backed provider."""

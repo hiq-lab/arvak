@@ -301,8 +301,13 @@ impl Parser {
             vec![]
         };
 
-        // Parse qubits
-        let qubits = self.parse_qubit_refs()?;
+        // Parse qubits. The builtin `gphase(θ);` is the only gate that
+        // takes none.
+        let qubits = if name == "gphase" && self.check(&Token::Semicolon) {
+            vec![]
+        } else {
+            self.parse_qubit_refs()?
+        };
         self.expect(Token::Semicolon)?;
 
         Ok(Statement::Gate(GateCall {

@@ -161,6 +161,20 @@ impl Lowerer {
             .collect::<ParseResult<_>>()?;
 
         match call.name.to_lowercase().as_str() {
+            // Global phase: no instruction, only the circuit's global phase
+            // changes. Qubit operands (as exported by Qrisp) do not change
+            // that. A symbolic angle cannot be stored in the f64 phase and is
+            // dropped; the global phase is unobservable either way.
+            // `ctrl @ gphase` is a real phase gate, but modifiers are not
+            // parsed, so it never reaches this point.
+            "gphase" => {
+                if let Some(theta) = params.first().and_then(ParameterExpression::as_f64) {
+                    let dag = circuit.dag_mut();
+                    dag.set_global_phase(dag.global_phase() + theta);
+                }
+                Ok(())
+            }
+
             // Single-qubit gates
             "id" | "i" => {
                 // Identity gates are intentionally dropped during lowering
