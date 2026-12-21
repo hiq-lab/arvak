@@ -648,15 +648,20 @@ class TestMeasurementSemantics:
         qc.measure(0, 1)
         assert_same_distribution(exact_probs(qc), arvak_probs(qc), "mid-circuit collapse")
 
-    def test_classically_controlled_op_rejected(self):
+    def test_classically_controlled_op_converts(self):
+        """Replaces test_classically_controlled_op_rejected (its premise, no
+        feed-forward in Arvak, no longer holds): the same c_if becomes an
+        if block, and Arvak's distribution equals Qrisp's."""
         _quiet()
         from qrisp.circuit import XGate
 
-        qc = QuantumCircuit(2, 1)
+        qc = QuantumCircuit(2, 2)
+        qc.h(0)
         qc.measure(0, 0)
         qc.append(XGate().c_if(), [1], [0])
-        with pytest.raises(NotImplementedError, match="feed-forward"):
-            qrisp_to_qasm3(qc)
+        qc.measure(1, 1)
+        assert "if (c[0]) {" in qrisp_to_qasm3(qc)
+        assert_same_distribution(exact_probs(qc), arvak_probs(qc), "c_if")
 
 
 def exact_counts(qc: QuantumCircuit, shots: int) -> dict[str, int]:
