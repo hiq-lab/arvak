@@ -116,14 +116,12 @@ A gate with associated metadata.
 pub struct Gate {
     pub kind: GateKind,
     pub label: Option<String>,
-    pub condition: Option<ClassicalCondition>,
-}
-
-pub struct ClassicalCondition {
-    pub register: String,
-    pub value: u64,
 }
 ```
+
+Gates carry no classical condition (removed in 3.0; feed-forward is an
+[`IfElse`](#classical-feed-forward-ifelse) block). Deserializing a gate that
+still has the pre-3.0 `"condition"` key fails instead of dropping it.
 
 ## Parameter Expressions
 
@@ -184,8 +182,46 @@ pub enum InstructionKind {
     Reset,
     Barrier,
     Delay { duration: u64 },
+    Shuttle { from_zone: u32, to_zone: u32 },
+    NoiseChannel { model: NoiseModel, role: NoiseRole },
+    IfElse(Box<IfElse>),
 }
 ```
+
+### Classical feed-forward (IfElse)
+
+```rust
+pub enum Condition {
+    /// clbit == value
+    Bit { clbit: ClbitId, value: bool },
+    /// (Σ clbits[i]·2^i) == value, clbits[0] least significant, 1..=64 distinct bits
+    Register { clbits: Vec<ClbitId>, value: u64 },
+}
+
+pub struct IfElse {
+    pub condition: Condition,
+    pub true_body: Vec<Instruction>,   // program order
+    pub false_body: Vec<Instruction>,  // empty: no else
+}
+```
+
+* Conditions name clbit ids, never register names (register names do not
+  survive `Circuit::from_dag` or QASM lowering).
+* The outer instruction's `qubits` are the sorted union of every qubit used
+  in either body (recursively); its `clbits` are the condition bits plus
+  every clbit used in either body. `Instruction::if_else` computes this
+  closure; `CircuitDag::apply` rejects a block whose stored operands
+  disagree (`IrError::InvalidControlFlow`). The DAG then orders the block
+  against everything it reads or writes with no special casing.
+* The condition is read once, at block entry; unmeasured clbits read 0.
+  A global phase inside a body is unobservable and dropped by the compiler.
+* Bodies may hold gates, measure, reset, barrier, delay, noise channels and
+  nested blocks (depth ≤ 64); `Shuttle` is rejected.
+* Canonical form: a one-bit register condition becomes `Bit`; a `Bit`
+  condition with only an else body is inverted.
+* Builders: `Circuit::if_then(cond, |b| ...)`, `Circuit::if_else(cond, |t| ...,
+  |f| ...)`, `Circuit::append_if_else(block)`; `CircuitDag::has_control_flow()`,
+  `max_block_depth()`. `num_ops()`/`depth()` count a block as one op.
 
 ### Instruction
 

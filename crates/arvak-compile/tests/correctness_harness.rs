@@ -146,7 +146,7 @@ fn refsim_outcome_distribution_handles_measure_and_reset() {
     c.reset(QubitId(0)).unwrap();
     c.x(QubitId(1)).unwrap();
     c.measure(QubitId(0), ClbitId(1)).unwrap();
-    let d = refsim::outcome_distribution(c.dag(), &refsim::identity_map(2), 2, None);
+    let d = refsim::outcome_distribution(c.dag(), &refsim::identity_map(2), 2);
     assert_eq!(d.len(), 2);
     assert!((d[&0b00] - 0.5).abs() < 1e-12);
     assert!((d[&0b01] - 0.5).abs() < 1e-12);

@@ -318,6 +318,10 @@ impl Backend for QuandelaBackend {
 
     #[instrument(skip(self, circuit))]
     async fn validate(&self, circuit: &Circuit, shots: u32) -> HalResult<ValidationResult> {
+        // Feed-forward (if/else) only on backends advertising dynamic circuits.
+        if let Some(invalid) = arvak_hal::check_dynamic_circuits(circuit, self.capabilities()) {
+            return Ok(invalid);
+        }
         let caps = self.capabilities();
         let mut reasons = Vec::new();
 
@@ -568,6 +572,29 @@ mod tests {
         let b = QuandelaBackend::for_platform("quandela_altair").unwrap();
         let caps = b.capabilities();
         assert_eq!(caps.num_qubits, 5);
+    }
+
+    #[tokio::test]
+    async fn test_validate_rejects_feed_forward() {
+        let backend = QuandelaBackend::for_platform("sim:ascella").unwrap();
+        let mut circuit = Circuit::with_size("ff", 1, 1);
+        circuit
+            .measure(arvak_ir::QubitId(0), arvak_ir::ClbitId(0))
+            .unwrap();
+        circuit
+            .if_then(arvak_ir::Condition::bit(arvak_ir::ClbitId(0), true), |b| {
+                b.x(arvak_ir::QubitId(0))?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!backend.capabilities().supports_dynamic_circuits());
+        match backend.validate(&circuit, 10).await.unwrap() {
+            ValidationResult::Invalid { reasons } => assert!(
+                reasons.iter().any(|r| r.contains("dynamic circuits")),
+                "{reasons:?}"
+            ),
+            other => panic!("feed-forward must be rejected, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -34,7 +34,11 @@ impl Pass for Unroll3q {
         PassKind::Transformation
     }
 
-    fn run(&self, dag: &mut CircuitDag, _properties: &mut PropertySet) -> CompileResult<()> {
+    fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        // Bodies first: wide gates and measurements inside `if`/`else`
+        // blocks must be expanded too, so routing never sees a wide op.
+        crate::control_flow::run_on_blocks(self, dag, properties)?;
+
         let needs_unroll = dag.topological_ops().any(|(_, inst)| match &inst.kind {
             InstructionKind::Gate(_) => inst.qubits.len() >= 3,
             InstructionKind::Measure => inst.qubits.len() >= 2,

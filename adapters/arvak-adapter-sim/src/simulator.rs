@@ -43,13 +43,24 @@ pub struct SimulatorBackend {
     seed: Option<u64>,
 }
 
+/// The statevector simulator's capabilities: the generic simulator
+/// descriptor plus per-shot feed-forward (`dynamic_circuits`) and
+/// mid-circuit measurement, which [`run_simulation_seeded`] executes.
+fn sim_capabilities(max_qubits: u32) -> Capabilities {
+    let mut caps = Capabilities::simulator(max_qubits);
+    caps.features
+        .push(arvak_hal::FEATURE_DYNAMIC_CIRCUITS.into());
+    caps.features.push("mid_circuit_measurement".into());
+    caps
+}
+
 impl SimulatorBackend {
     /// Create a new simulator backend with default settings.
     pub fn new() -> Self {
         let max_qubits = 20;
         Self {
             config: BackendConfig::new("simulator"),
-            capabilities: Capabilities::simulator(max_qubits),
+            capabilities: sim_capabilities(max_qubits),
             jobs: Arc::new(Mutex::new(FxHashMap::default())),
             max_qubits,
             seed: None,
@@ -60,7 +71,7 @@ impl SimulatorBackend {
     pub fn with_max_qubits(max_qubits: u32) -> Self {
         Self {
             config: BackendConfig::new("simulator"),
-            capabilities: Capabilities::simulator(max_qubits),
+            capabilities: sim_capabilities(max_qubits),
             jobs: Arc::new(Mutex::new(FxHashMap::default())),
             max_qubits,
             seed: None,
@@ -153,16 +164,25 @@ pub fn run_simulation_seeded(
     let mut counts = Counts::new();
 
     if needs_trajectories(&instructions) {
-        // Mid-circuit measurement or reset: each shot is an independent
-        // trajectory that collapses at every measurement and records the
-        // classical bit at that moment (later gates on the measured qubit
-        // must not change it).
-        let num_clbits = readout.as_ref().map_or(0, Vec::len);
-        // The unitary prefix before the first measurement or reset is the
-        // same for every shot: simulate it once.
+        // Mid-circuit measurement, reset or feed-forward: each shot is an
+        // independent trajectory that collapses at every measurement,
+        // records the classical bit at that moment (later gates on the
+        // measured qubit must not change it) and evaluates `if`/`else`
+        // conditions against the bits recorded so far.
+        let num_clbits = readout
+            .as_ref()
+            .map_or(0, Vec::len)
+            .max(circuit.num_clbits());
+        // The unitary prefix before the first measurement, reset or block
+        // is the same for every shot: simulate it once.
         let split = instructions
             .iter()
-            .position(|i| matches!(i.kind, InstructionKind::Measure | InstructionKind::Reset))
+            .position(|i| {
+                matches!(
+                    i.kind,
+                    InstructionKind::Measure | InstructionKind::Reset | InstructionKind::IfElse(_)
+                )
+            })
             .unwrap_or(instructions.len());
         let (prefix, rest) = instructions.split_at(split);
         let mut base = Statevector::new(num_qubits);
@@ -172,16 +192,7 @@ pub fn run_simulation_seeded(
         for shot in 0..shots {
             let mut sv = base.clone();
             let mut clbits = vec![false; num_clbits];
-            for inst in rest {
-                if matches!(inst.kind, InstructionKind::Measure) {
-                    for (qubit, clbit) in inst.qubits.iter().zip(&inst.clbits) {
-                        let r: f64 = rand::Rng::r#gen(&mut rng);
-                        clbits[clbit.0 as usize] = sv.measure_qubit(qubit.0 as usize, r);
-                    }
-                } else {
-                    sv.apply(inst, &mut rng)?;
-                }
-            }
+            run_trajectory(rest, &mut sv, &mut clbits, &mut rng)?;
             let bitstring = if readout.is_some() {
                 clbits
                     .iter()
@@ -220,22 +231,99 @@ pub fn run_simulation_seeded(
 /// 1 GiB).
 const MAX_STATEVECTOR_QUBITS: usize = 26;
 
+/// Execute `ops` on one shot's statevector and classical register.
+///
+/// Measurements collapse and write their clbit; an `if`/`else` block reads
+/// its condition from `clbits` when control reaches it (unmeasured bits
+/// read 0) and runs the selected body; everything else is applied to the
+/// statevector.
+fn run_trajectory<R: rand::Rng>(
+    ops: &[Instruction],
+    sv: &mut Statevector,
+    clbits: &mut Vec<bool>,
+    rng: &mut R,
+) -> Result<(), String> {
+    for inst in ops {
+        match &inst.kind {
+            InstructionKind::Measure => {
+                for (qubit, clbit) in inst.qubits.iter().zip(&inst.clbits) {
+                    let r: f64 = rng.r#gen();
+                    let c = clbit.0 as usize;
+                    if c >= clbits.len() {
+                        clbits.resize(c + 1, false);
+                    }
+                    clbits[c] = sv.measure_qubit(qubit.0 as usize, r);
+                }
+            }
+            InstructionKind::IfElse(block) => {
+                let taken = block
+                    .condition
+                    .evaluate(|c| clbits.get(c.0 as usize).copied().unwrap_or(false));
+                let body = if taken {
+                    &block.true_body
+                } else {
+                    &block.false_body
+                };
+                run_trajectory(body, sv, clbits, rng)?;
+            }
+            _ => sv.apply(inst, rng)?,
+        }
+    }
+    Ok(())
+}
+
 /// Renumber the qubits that any non-barrier, non-delay operation touches to
 /// `0..k` (in ascending id order) and drop barriers and delays, which are
 /// no-ops for the simulator. Clbits are unchanged. Returns the rewritten
 /// instructions and `k`.
 fn compact_active_qubits(instructions: &[Instruction]) -> (Vec<Instruction>, usize) {
-    let is_noop = |i: &Instruction| {
+    fn is_noop(i: &Instruction) -> bool {
         matches!(
             i.kind,
             InstructionKind::Barrier | InstructionKind::Delay { .. }
         )
-    };
-    let mut active: Vec<u32> = instructions
-        .iter()
-        .filter(|i| !is_noop(i))
-        .flat_map(|i| i.qubits.iter().map(|q| q.0))
-        .collect();
+    }
+    fn collect(ops: &[Instruction], active: &mut Vec<u32>) {
+        for i in ops.iter().filter(|i| !is_noop(i)) {
+            match &i.kind {
+                InstructionKind::IfElse(b) => {
+                    collect(&b.true_body, active);
+                    collect(&b.false_body, active);
+                }
+                _ => active.extend(i.qubits.iter().map(|q| q.0)),
+            }
+        }
+    }
+    fn rewrite(ops: &[Instruction], index: &FxHashMap<u32, u32>) -> Vec<Instruction> {
+        ops.iter()
+            .filter(|i| !is_noop(i))
+            .map(|i| {
+                let kind = match &i.kind {
+                    InstructionKind::IfElse(b) => {
+                        InstructionKind::IfElse(Box::new(arvak_ir::IfElse::new(
+                            b.condition.clone(),
+                            rewrite(&b.true_body, index),
+                            rewrite(&b.false_body, index),
+                        )))
+                    }
+                    other => other.clone(),
+                };
+                Instruction {
+                    kind,
+                    // A block's operands may include qubits used only by
+                    // dropped barriers/delays; keep only the active ones.
+                    qubits: i
+                        .qubits
+                        .iter()
+                        .filter_map(|q| index.get(&q.0).map(|&n| arvak_ir::QubitId(n)))
+                        .collect(),
+                    clbits: i.clbits.clone(),
+                }
+            })
+            .collect()
+    }
+    let mut active = Vec::new();
+    collect(instructions, &mut active);
     active.sort_unstable();
     active.dedup();
     let index: FxHashMap<u32, u32> = active
@@ -243,20 +331,7 @@ fn compact_active_qubits(instructions: &[Instruction]) -> (Vec<Instruction>, usi
         .enumerate()
         .map(|(new, &old)| (old, new as u32))
         .collect();
-    let rewritten = instructions
-        .iter()
-        .filter(|i| !is_noop(i))
-        .map(|i| Instruction {
-            kind: i.kind.clone(),
-            qubits: i
-                .qubits
-                .iter()
-                .map(|q| arvak_ir::QubitId(index[&q.0]))
-                .collect(),
-            clbits: i.clbits.clone(),
-        })
-        .collect();
-    (rewritten, active.len())
+    (rewrite(instructions, &index), active.len())
 }
 
 /// Whether sampling the final state is NOT enough: a reset anywhere, or
@@ -266,7 +341,7 @@ fn needs_trajectories(instructions: &[Instruction]) -> bool {
     let mut measured = std::collections::HashSet::new();
     for inst in instructions {
         match inst.kind {
-            InstructionKind::Reset => return true,
+            InstructionKind::Reset | InstructionKind::IfElse(_) => return true,
             InstructionKind::Measure => measured.extend(inst.qubits.iter().copied()),
             InstructionKind::Barrier | InstructionKind::Delay { .. } => {}
             _ => {
@@ -285,21 +360,33 @@ fn needs_trajectories(instructions: &[Instruction]) -> bool {
 /// covering the full qubit register. Only used for circuits whose
 /// measurements are all terminal (see [`needs_trajectories`]).
 fn clbit_readout(instructions: &[Instruction], num_clbits: usize) -> Option<Vec<Option<usize>>> {
-    let mut sources: Vec<Option<usize>> = vec![None; num_clbits];
-    let mut any = false;
-    for inst in instructions {
-        if !matches!(inst.kind, InstructionKind::Measure) {
-            continue;
-        }
-        for (qubit, clbit) in inst.qubits.iter().zip(&inst.clbits) {
-            let clbit = clbit.0 as usize;
-            if clbit >= sources.len() {
-                sources.resize(clbit + 1, None);
+    fn scan(ops: &[Instruction], sources: &mut Vec<Option<usize>>, any: &mut bool) {
+        for inst in ops {
+            match &inst.kind {
+                InstructionKind::Measure => {
+                    for (qubit, clbit) in inst.qubits.iter().zip(&inst.clbits) {
+                        let clbit = clbit.0 as usize;
+                        if clbit >= sources.len() {
+                            sources.resize(clbit + 1, None);
+                        }
+                        sources[clbit] = Some(qubit.0 as usize);
+                        *any = true;
+                    }
+                }
+                // Measurements inside bodies make the result clbit-keyed;
+                // their sources only matter for trajectories, which record
+                // the bits directly.
+                InstructionKind::IfElse(b) => {
+                    scan(&b.true_body, sources, any);
+                    scan(&b.false_body, sources, any);
+                }
+                _ => {}
             }
-            sources[clbit] = Some(qubit.0 as usize);
-            any = true;
         }
     }
+    let mut sources: Vec<Option<usize>> = vec![None; num_clbits];
+    let mut any = false;
+    scan(instructions, &mut sources, &mut any);
     any.then_some(sources)
 }
 
@@ -339,6 +426,10 @@ impl Backend for SimulatorBackend {
     }
 
     async fn validate(&self, circuit: &Circuit, shots: u32) -> HalResult<ValidationResult> {
+        // Feed-forward (if/else) only on backends advertising dynamic circuits.
+        if let Some(invalid) = arvak_hal::check_dynamic_circuits(circuit, self.capabilities()) {
+            return Ok(invalid);
+        }
         let mut reasons = Vec::new();
 
         if circuit.num_qubits() > self.max_qubits as usize {
@@ -500,7 +591,7 @@ impl BackendFactory for SimulatorBackend {
             .and_then(serde_json::value::Value::as_u64);
 
         Ok(Self {
-            capabilities: Capabilities::simulator(max_qubits),
+            capabilities: sim_capabilities(max_qubits),
             config,
             jobs: Arc::new(Mutex::new(FxHashMap::default())),
             max_qubits,
@@ -760,5 +851,256 @@ mod tests {
         // HalError::Backend instead of the cached result.
         let err = backend.result(&job_id).await.unwrap_err();
         assert!(matches!(err, HalError::Backend(ref msg) if msg.contains("Cancelled")));
+    }
+
+    // -----------------------------------------------------------------
+    // Classical feed-forward (if/else)
+    // -----------------------------------------------------------------
+
+    use arvak_ir::{Condition, Instruction as Inst, StandardGate};
+
+    fn only_key(result: &ExecutionResult) -> String {
+        let keys: Vec<_> = result.counts.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(
+            keys.len(),
+            1,
+            "expected a deterministic outcome, got {keys:?}"
+        );
+        keys[0].clone()
+    }
+
+    /// Teleportation with feed-forward corrections: for basis inputs |0>
+    /// and |1> (and |+> checked after an H) the target qubit reproduces
+    /// the input in 100 % of the shots.
+    #[test]
+    fn test_teleportation_feed_forward_is_exact() {
+        for (input, undo_h) in [(0u8, false), (1, false), (0, true), (1, true)] {
+            let mut c = Circuit::with_size("tele", 3, 3);
+            if input == 1 {
+                c.x(QubitId(0)).unwrap();
+            }
+            if undo_h {
+                c.h(QubitId(0)).unwrap();
+            }
+            c.h(QubitId(1)).unwrap();
+            c.cx(QubitId(1), QubitId(2)).unwrap();
+            c.cx(QubitId(0), QubitId(1)).unwrap();
+            c.h(QubitId(0)).unwrap();
+            c.measure(QubitId(0), ClbitId(0)).unwrap();
+            c.measure(QubitId(1), ClbitId(1)).unwrap();
+            c.if_then(Condition::bit(ClbitId(1), true), |b| {
+                b.x(QubitId(2))?;
+                Ok(())
+            })
+            .unwrap();
+            c.if_then(Condition::bit(ClbitId(0), true), |b| {
+                b.z(QubitId(2))?;
+                Ok(())
+            })
+            .unwrap();
+            if undo_h {
+                c.h(QubitId(2)).unwrap();
+            }
+            c.measure(QubitId(2), ClbitId(2)).unwrap();
+            let result = run_simulation_seeded(&c, 2000, Some(11)).unwrap();
+            for (key, n) in result.counts.iter() {
+                // clbit 2 is the leftmost character.
+                assert_eq!(
+                    key.chars().next().unwrap(),
+                    if input == 1 { '1' } else { '0' },
+                    "input {input} (h={undo_h}): outcome {key} x{n}"
+                );
+            }
+            // The Bell measurement itself is uniform.
+            assert_eq!(result.counts.len(), 4, "{:?}", result.counts);
+        }
+    }
+
+    /// Active reset: measure; if (c) x. The qubit always ends in |0>.
+    #[test]
+    fn test_active_reset() {
+        let mut c = Circuit::with_size("reset", 1, 2);
+        c.h(QubitId(0)).unwrap();
+        c.measure(QubitId(0), ClbitId(0)).unwrap();
+        c.if_then(Condition::bit(ClbitId(0), true), |b| {
+            b.x(QubitId(0))?;
+            Ok(())
+        })
+        .unwrap();
+        c.measure(QubitId(0), ClbitId(1)).unwrap();
+        let result = run_simulation_seeded(&c, 4000, Some(5)).unwrap();
+        assert_eq!(result.counts.get("10") + result.counts.get("11"), 0);
+        let ones = result.counts.get("01");
+        assert!((1700..=2300).contains(&ones), "{:?}", result.counts);
+        assert_eq!(ones + result.counts.get("00"), 4000);
+    }
+
+    #[test]
+    fn test_if_else_on_deterministic_bit() {
+        for prep in [false, true] {
+            let mut c = Circuit::with_size("ie", 2, 2);
+            if prep {
+                c.x(QubitId(0)).unwrap();
+            }
+            c.measure(QubitId(0), ClbitId(0)).unwrap();
+            c.if_else(
+                Condition::bit(ClbitId(0), true),
+                |b| {
+                    b.x(QubitId(1))?;
+                    Ok(())
+                },
+                |b| {
+                    b.h(QubitId(1))?
+                        .z(QubitId(1))?
+                        .h(QubitId(1))?
+                        .x(QubitId(1))?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            c.measure(QubitId(1), ClbitId(1)).unwrap();
+            // true branch: X -> 1; false branch: (HZH) X = X X = I -> 0.
+            let want = if prep { "11" } else { "00" };
+            assert_eq!(
+                only_key(&run_simulation_seeded(&c, 200, Some(1)).unwrap()),
+                want
+            );
+        }
+    }
+
+    /// `c == 2` must read clbits LSB-first: c0 = 0, c1 = 1.
+    #[test]
+    fn test_register_condition_value_pins_bit_order() {
+        for (value, fires) in [(2u64, true), (1, false)] {
+            let mut c = Circuit::with_size("reg", 3, 3);
+            c.x(QubitId(1)).unwrap();
+            c.measure(QubitId(0), ClbitId(0)).unwrap();
+            c.measure(QubitId(1), ClbitId(1)).unwrap();
+            c.if_then(
+                Condition::register([ClbitId(0), ClbitId(1)], value).unwrap(),
+                |b| {
+                    b.x(QubitId(2))?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            c.measure(QubitId(2), ClbitId(2)).unwrap();
+            let want = if fires { "110" } else { "010" };
+            assert_eq!(
+                only_key(&run_simulation_seeded(&c, 100, Some(2)).unwrap()),
+                want,
+                "c == {value}"
+            );
+        }
+    }
+
+    /// A measurement inside a body writes a bit a later block reads; the
+    /// running block's own condition is read once, at entry.
+    #[test]
+    fn test_measure_in_body_feeds_a_later_block_and_nesting() {
+        let mut c = Circuit::with_size("nest", 3, 3);
+        c.x(QubitId(0)).unwrap();
+        c.measure(QubitId(0), ClbitId(0)).unwrap();
+        c.if_then(Condition::bit(ClbitId(0), true), |b| {
+            // Overwrites c0 with 0 (q1 is |0>): the running block continues.
+            b.measure(QubitId(1), ClbitId(0))?;
+            b.x(QubitId(1))?;
+            b.if_then(Condition::bit(ClbitId(0), false), |bb| {
+                bb.x(QubitId(2))?;
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        c.if_then(Condition::bit(ClbitId(0), true), |b| {
+            b.x(QubitId(2))?;
+            Ok(())
+        })
+        .unwrap();
+        c.measure(QubitId(1), ClbitId(1)).unwrap();
+        c.measure(QubitId(2), ClbitId(2)).unwrap();
+        assert_eq!(
+            only_key(&run_simulation_seeded(&c, 100, Some(4)).unwrap()),
+            "110"
+        );
+    }
+
+    /// The block acts on q3 only, which nothing else touches: the qubit
+    /// compaction must remap qubits inside bodies.
+    #[test]
+    fn test_block_on_otherwise_idle_qubit() {
+        let mut c = Circuit::with_size("idle", 5, 2);
+        c.x(QubitId(0)).unwrap();
+        c.measure(QubitId(0), ClbitId(0)).unwrap();
+        c.if_then(Condition::bit(ClbitId(0), true), |b| {
+            b.x(QubitId(3))?.measure(QubitId(3), ClbitId(1))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            only_key(&run_simulation_seeded(&c, 50, Some(9)).unwrap()),
+            "11"
+        );
+    }
+
+    /// Conditions read 0 for bits that were never measured, also when the
+    /// circuit has no measurement at all.
+    #[test]
+    fn test_unmeasured_condition_bits_read_zero() {
+        let mut c = Circuit::with_size("u", 1, 1);
+        c.if_else(
+            Condition::bit(ClbitId(0), true),
+            |b| {
+                b.h(QubitId(0))?;
+                Ok(())
+            },
+            |b| {
+                b.x(QubitId(0))?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        // No measurement: the result covers the qubit register.
+        assert_eq!(
+            only_key(&run_simulation_seeded(&c, 50, Some(1)).unwrap()),
+            "1"
+        );
+    }
+
+    #[test]
+    fn test_statevector_apply_refuses_blocks() {
+        let blk = Inst::if_else(
+            Condition::bit(ClbitId(0), true),
+            vec![Inst::single_qubit_gate(StandardGate::X, QubitId(0))],
+            vec![],
+        )
+        .unwrap();
+        let mut sv = Statevector::new(1);
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0);
+        let err = sv.apply(&blk, &mut rng).unwrap_err();
+        assert!(err.contains("trajectory"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_simulator_advertises_and_accepts_dynamic_circuits() {
+        let backend = SimulatorBackend::new();
+        assert!(backend.capabilities().supports_dynamic_circuits());
+        assert!(
+            backend
+                .capabilities()
+                .features
+                .contains(&"mid_circuit_measurement".to_string())
+        );
+        let mut c = Circuit::with_size("ff", 1, 1);
+        c.measure(QubitId(0), ClbitId(0)).unwrap();
+        c.if_then(Condition::bit(ClbitId(0), false), |b| {
+            b.x(QubitId(0))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(backend.validate(&c, 10).await.unwrap().is_valid());
+        let job = backend.submit(&c, 10, None).await.unwrap();
+        let result = backend.result(&job).await.unwrap();
+        assert_eq!(result.counts.get("0"), 10);
     }
 }

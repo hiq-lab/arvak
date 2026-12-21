@@ -54,6 +54,36 @@ impl Pass for MeasurementBarrierVerification {
     // implementations of analysis passes must treat the DAG as read-only.
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        // The outer sequence treats a block like any other op on its
+        // qubits; the same check then runs on every body.
+        let (qubits_checked, mut measurements_found) = check_wire_order(dag)?;
+        crate::control_flow::for_each_body(dag, &mut |body| {
+            let (_, m) = check_wire_order(body)?;
+            measurements_found += m;
+            Ok(())
+        })?;
+
+        let result = VerificationResult {
+            passed: true,
+            qubits_checked,
+            measurements_found,
+        };
+
+        debug!(
+            "Measurement barrier verification passed: {} qubits checked, {} measurements found",
+            result.qubits_checked, result.measurements_found
+        );
+
+        properties.insert(result);
+
+        Ok(())
+    }
+}
+
+/// Check that topological order is consistent with wire order on every
+/// qubit. Returns (qubits checked, measurements found).
+fn check_wire_order(dag: &CircuitDag) -> CompileResult<(usize, usize)> {
+    {
         // Build per-qubit operation ordering from topological sort.
         // For each qubit, collect the ordered list of (position, instruction_kind).
         let num_qubits = dag.num_qubits();
@@ -188,20 +218,7 @@ impl Pass for MeasurementBarrierVerification {
             }
         }
 
-        let result = VerificationResult {
-            passed: true,
-            qubits_checked: qubit_ops.len(),
-            measurements_found,
-        };
-
-        debug!(
-            "Measurement barrier verification passed: {} qubits checked, {} measurements found",
-            result.qubits_checked, result.measurements_found
-        );
-
-        properties.insert(result);
-
-        Ok(())
+        Ok((qubit_ops.len(), measurements_found))
     }
 }
 

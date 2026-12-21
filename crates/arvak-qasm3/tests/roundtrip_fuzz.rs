@@ -18,8 +18,8 @@ mod refsim;
 use std::f64::consts::PI;
 
 use arvak_ir::{
-    Circuit, ClbitId, GateKind, Instruction, InstructionKind, ParameterExpression, QubitId,
-    StandardGate,
+    Circuit, ClbitId, Condition, GateKind, Instruction, InstructionKind, ParameterExpression,
+    QubitId, StandardGate,
 };
 use arvak_qasm3::{emit, emit_qasm2, parse};
 use refsim::Rng;
@@ -194,31 +194,55 @@ fn assert_same_program(a: &Circuit, b: &Circuit, label: &str) {
         let (sa, sb) = (seq(a), seq(b));
         assert_eq!(sa.len(), sb.len(), "{label}: op count on q{q}");
         for (x, y) in sa.iter().zip(&sb) {
-            assert_eq!(x.qubits, y.qubits, "{label}: operands on q{q}");
-            assert_eq!(x.clbits, y.clbits, "{label}: clbits on q{q}");
-            match (&x.kind, &y.kind) {
-                (InstructionKind::Gate(gx), InstructionKind::Gate(gy)) => {
-                    assert_eq!(gx.name(), gy.name(), "{label}: gate on q{q}");
-                    let (px, py) = (params(&gx.kind), params(&gy.kind));
-                    assert_eq!(px.len(), py.len(), "{label}");
-                    for (u, v) in px.iter().zip(&py) {
-                        assert!(
-                            angles_match(*u, *v),
-                            "{label}: {} angle {u:e} came back as {v:e}",
-                            gx.name()
-                        );
-                    }
-                }
-                (kx, ky) => assert_eq!(kx, ky, "{label}: instruction on q{q}"),
-            }
+            assert_same_instruction(x, y, &format!("{label}: q{q}"));
         }
     }
 }
 
+/// Structural equality of two instructions, recursing into `if`/`else`
+/// bodies, with angles compared modulo the emitter's π-snapping.
+fn assert_same_instruction(x: &Instruction, y: &Instruction, label: &str) {
+    assert_eq!(x.qubits, y.qubits, "{label}: operands");
+    assert_eq!(x.clbits, y.clbits, "{label}: clbits");
+    match (&x.kind, &y.kind) {
+        (InstructionKind::Gate(gx), InstructionKind::Gate(gy)) => {
+            assert_eq!(gx.name(), gy.name(), "{label}: gate");
+            let (px, py) = (params(&gx.kind), params(&gy.kind));
+            assert_eq!(px.len(), py.len(), "{label}");
+            for (u, v) in px.iter().zip(&py) {
+                assert!(
+                    angles_match(*u, *v),
+                    "{label}: {} angle {u:e} came back as {v:e}",
+                    gx.name()
+                );
+            }
+        }
+        (InstructionKind::IfElse(bx), InstructionKind::IfElse(by)) => {
+            assert_eq!(bx.condition, by.condition, "{label}: condition");
+            assert_eq!(bx.true_body.len(), by.true_body.len(), "{label}: true body");
+            assert_eq!(
+                bx.false_body.len(),
+                by.false_body.len(),
+                "{label}: false body"
+            );
+            for (i, (u, v)) in bx.true_body.iter().zip(&by.true_body).enumerate() {
+                assert_same_instruction(u, v, &format!("{label} / if[{i}]"));
+            }
+            for (i, (u, v)) in bx.false_body.iter().zip(&by.false_body).enumerate() {
+                assert_same_instruction(u, v, &format!("{label} / else[{i}]"));
+            }
+        }
+        (kx, ky) => assert_eq!(kx, ky, "{label}: instruction"),
+    }
+}
+
 fn is_unitary(c: &Circuit) -> bool {
-    c.dag()
-        .topological_ops()
-        .all(|(_, i)| !matches!(i.kind, InstructionKind::Measure | InstructionKind::Reset))
+    c.dag().topological_ops().all(|(_, i)| {
+        !matches!(
+            i.kind,
+            InstructionKind::Measure | InstructionKind::Reset | InstructionKind::IfElse(_)
+        )
+    })
 }
 
 fn assert_same_semantics(a: &Circuit, b: &Circuit, exact_phase: bool, label: &str) {
@@ -236,8 +260,8 @@ fn assert_same_semantics(a: &Circuit, b: &Circuit, exact_phase: bool, label: &st
         };
         assert!(d < 1e-8, "{label}: unitary differs by {d:.3e}");
     } else {
-        let da = refsim::outcome_distribution(a.dag(), &map, n, None);
-        let db = refsim::outcome_distribution(b.dag(), &map, n, None);
+        let da = refsim::outcome_distribution(a.dag(), &map, n);
+        let db = refsim::outcome_distribution(b.dag(), &map, n);
         let d = refsim::tvd(&da, &db);
         assert!(d < 1e-9, "{label}: distribution differs (TVD {d:.3e})");
     }
@@ -342,8 +366,20 @@ fn qasm3_parse_corpus() {
 fn qasm3_rejects_unsupported_constructs() {
     let bad: &[(&str, &str)] = &[
         (
-            "if statement",
-            "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nbit[1] c;\nc[0] = measure q[0];\nif (c[0]) x q[0];\n",
+            "while loop",
+            "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nbit[1] c;\nc[0] = measure q[0];\nwhile (c[0]) { x q[0]; c[0] = measure q[0]; }\n",
+        ),
+        (
+            "&& condition",
+            "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nbit[2] c;\nif (c[0] && c[1]) x q[0];\n",
+        ),
+        (
+            "classical assignment",
+            "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nbit[1] c;\nc[0] = 1;\nif (c[0]) x q[0];\n",
+        ),
+        (
+            "condition value out of range",
+            "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nbit[2] c;\nif (c == 4) x q[0];\n",
         ),
         (
             "for loop",
@@ -372,17 +408,199 @@ fn qasm3_rejects_unsupported_constructs() {
     }
 }
 
-/// A classically-conditioned gate cannot enter a circuit at all (the DAG
-/// rejects it), so the emitter can never silently drop a condition.
+/// Replaces `conditioned_gates_never_reach_the_emitter` (gate-level
+/// conditions no longer exist): the measure-then-`if` program that used to
+/// be rejected now parses into a block, reaches the emitter and survives the
+/// round trip exactly, and its feed-forward actually executes.
 #[test]
-fn conditioned_gates_never_reach_the_emitter() {
-    use arvak_ir::{ClassicalCondition, Gate};
-    let mut c = Circuit::with_size("c", 1, 1);
-    let g = Gate::standard(StandardGate::X).with_condition(ClassicalCondition::new("c", 1));
+fn feed_forward_reaches_the_emitter_and_survives() {
+    let src = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[1] q;\nbit[1] c;\nx q[0];\nc[0] = measure q[0];\nif (c[0]) x q[0];\n";
+    let c = parse(src).unwrap();
+    assert!(c.has_control_flow());
+    let text = emit(&c).unwrap();
+    assert!(text.contains("if (c[0]) {"), "{text}");
+    let back = parse(&text).unwrap();
+    assert_same_program(&c, &back, "measure-then-if");
+    assert_eq!(emit(&back).unwrap(), text);
+    // Active reset: q ends in |0> deterministically, c[0] = 1.
+    let mut m = back.clone();
+    m.add_clbit();
+    m.measure(QubitId(0), ClbitId(1)).unwrap();
+    let d = refsim::outcome_distribution(m.dag(), &refsim::identity_map(1), 1);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!((d[&0b01] - 1.0).abs() < 1e-12, "{d:?}");
+}
+
+/// Random bodies for feed-forward fuzzing: gates, measure, reset, barrier,
+/// delay and nested blocks.
+fn random_body(rng: &mut Rng, n: usize, nc: usize, depth: usize, len: usize) -> Vec<Instruction> {
+    let mut body = Vec::new();
+    for _ in 0..len {
+        let roll = rng.below(100);
+        if roll < 10 && depth < 3 {
+            body.push(random_block(rng, n, nc, depth + 1));
+        } else if roll < 22 {
+            body.push(Instruction::measure(
+                QubitId(rng.below(n) as u32),
+                ClbitId(rng.below(nc) as u32),
+            ));
+        } else if roll < 28 {
+            body.push(Instruction::reset(QubitId(rng.below(n) as u32)));
+        } else if roll < 32 {
+            let k = 1 + rng.below(n);
+            body.push(Instruction::barrier(distinct(rng, n, k)));
+        } else if roll < 35 {
+            body.push(Instruction::delay(
+                QubitId(rng.below(n) as u32),
+                rng.below(500) as u64,
+            ));
+        } else {
+            let g = loop {
+                let g = gate(rng.below(NUM_GATES), rng);
+                if g.num_qubits() as usize <= n {
+                    break g;
+                }
+            };
+            let qs = distinct(rng, n, g.num_qubits() as usize);
+            body.push(Instruction::gate(g, qs));
+        }
+    }
+    body
+}
+
+/// A random condition: single bit (either polarity), whole register,
+/// contiguous slice, or an arbitrary (non-contiguous, unordered) bit list.
+fn random_condition(rng: &mut Rng, nc: usize) -> Condition {
+    let width = 1 + rng.below(nc);
+    let clbits: Vec<ClbitId> = match rng.below(3) {
+        0 => {
+            let a = rng.below(nc - width + 1);
+            (a..a + width).map(|i| ClbitId(i as u32)).collect()
+        }
+        1 => (0..nc).map(|i| ClbitId(i as u32)).collect(),
+        _ => {
+            let mut pool: Vec<u32> = (0..nc as u32).collect();
+            (0..width)
+                .map(|_| ClbitId(pool.swap_remove(rng.below(pool.len()))))
+                .collect()
+        }
+    };
+    let value = rng.next_u64() & ((1u64 << clbits.len()) - 1);
+    Condition::register(clbits, value).unwrap().normalized()
+}
+
+fn random_block(rng: &mut Rng, n: usize, nc: usize, depth: usize) -> Instruction {
+    loop {
+        let cond = random_condition(rng, nc);
+        let t_len = rng.below(4);
+        let t = random_body(rng, n, nc, depth, t_len);
+        let f_len = if rng.below(2) == 0 {
+            0
+        } else {
+            1 + rng.below(3)
+        };
+        let f = random_body(rng, n, nc, depth, f_len);
+        if t.is_empty() && f.is_empty() {
+            continue;
+        }
+        return Instruction::if_else(cond, t, f).unwrap();
+    }
+}
+
+fn random_ff_circuit(rng: &mut Rng) -> Circuit {
+    let n = 1 + rng.below(4);
+    let nc = 1 + rng.below(4);
+    let mut c = Circuit::with_size("ff", n as u32, nc as u32);
+    let ops = 2 + rng.below(10);
+    for _ in 0..ops {
+        let roll = rng.below(100);
+        let inst = if roll < 30 {
+            random_block(rng, n, nc, 0)
+        } else {
+            random_body(rng, n, nc, 3, 1).remove(0)
+        };
+        c.dag_mut().apply(inst).unwrap();
+    }
+    c
+}
+
+/// Feed-forward round trip: random circuits with nested blocks, random
+/// conditions (bit, `!bit`, whole register, slices, aliases), measure and
+/// reset inside bodies. `parse(emit(c))` must reproduce the instruction
+/// tree exactly, `emit` must be a fixed point, and the exact outcome
+/// distributions must agree.
+#[test]
+fn qasm3_roundtrip_fuzz_feed_forward() {
+    let mut blocks = 0usize;
+    let mut aliases = 0usize;
+    for seed in 0..400 * scale() {
+        let mut rng = Rng(seed ^ 0xF00D);
+        let c = random_ff_circuit(&mut rng);
+        let label = format!("ff seed{seed}");
+        let text = emit(&c).unwrap_or_else(|e| panic!("{label}: emit failed: {e}"));
+        blocks += text.matches("if (").count();
+        aliases += text.matches("let _cond").count();
+        let back = parse(&text).unwrap_or_else(|e| panic!("{label}: parse failed: {e}\n{text}"));
+        assert_same_program(&c, &back, &label);
+        let again = emit(&back).unwrap();
+        assert_eq!(text, again, "{label}: emit is not a fixed point");
+        assert_same_semantics(&c, &back, true, &label);
+    }
+    assert!(blocks > 400, "only {blocks} blocks generated");
+    assert!(aliases > 20, "only {aliases} aliased conditions generated");
+}
+
+/// OpenQASM 2 can express only whole-register, else-free, gate-only
+/// blocks. Those round-trip semantically; everything else is rejected
+/// with `Unsupported` instead of being emitted unconditionally.
+#[test]
+fn qasm2_feed_forward_accepts_only_expressible_blocks() {
+    let mut accepted = 0;
+    let mut rejected = 0;
+    for seed in 0..300 * scale() {
+        let mut rng = Rng(seed ^ 0xBEEF);
+        let n = 1 + rng.below(3);
+        let nc = 1 + rng.below(3);
+        let mut c = Circuit::with_size("ff2", n as u32, nc as u32);
+        c.h(QubitId(0)).unwrap();
+        c.measure(QubitId(0), ClbitId(0)).unwrap();
+        let expressible = rng.below(2) == 0;
+        let block = if expressible {
+            let cond = Condition::register((0..nc as u32).map(ClbitId), rng.below(1 << nc) as u64)
+                .unwrap();
+            let body: Vec<_> = (0..1 + rng.below(3))
+                .map(|_| {
+                    let g = gate(rng.below(16), &mut rng);
+                    Instruction::gate(g, [QubitId(rng.below(n) as u32)])
+                })
+                .collect();
+            Instruction::if_else(cond, body, vec![]).unwrap()
+        } else {
+            random_block(&mut rng, n, nc, 0)
+        };
+        c.dag_mut().apply(block).unwrap();
+        for q in 0..n as u32 {
+            c.measure(QubitId(q), ClbitId(q % nc as u32)).unwrap();
+        }
+        match emit_qasm2(&c) {
+            Ok(text) => {
+                accepted += 1;
+                let back = parse(&text).unwrap_or_else(|e| panic!("seed{seed}: {e}\n{text}"));
+                assert_same_semantics(&c, &back, false, &format!("qasm2 ff seed{seed}"));
+            }
+            Err(e) => {
+                assert!(!expressible, "seed{seed}: expressible block rejected: {e}");
+                assert!(
+                    matches!(e, arvak_qasm3::ParseError::Unsupported(_)),
+                    "seed{seed}: {e}"
+                );
+                rejected += 1;
+            }
+        }
+    }
     assert!(
-        c.dag_mut()
-            .apply(Instruction::gate(g, [QubitId(0)]))
-            .is_err()
+        accepted > 100 && rejected > 50,
+        "{accepted} accepted, {rejected} rejected"
     );
 }
 

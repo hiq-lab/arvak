@@ -139,7 +139,11 @@ impl Pass for CancelCX {
         PassKind::Transformation
     }
 
-    fn run(&self, dag: &mut CircuitDag, _properties: &mut PropertySet) -> CompileResult<()> {
+    fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        // Blocks are opaque here (only `Gate` successors cancel, so nothing
+        // cancels across a block); their bodies are optimized independently.
+        crate::control_flow::run_on_blocks(self, dag, properties)?;
+
         // Keep cancelling until no more pairs found.
         // Bound iterations to avoid pathological cases.
         const MAX_ITERATIONS: usize = 100;
@@ -364,7 +368,11 @@ impl Pass for CommutativeCancellation {
         PassKind::Transformation
     }
 
-    fn run(&self, dag: &mut CircuitDag, _properties: &mut PropertySet) -> CompileResult<()> {
+    fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        // Blocks are opaque here (only `Gate` successors cancel, so nothing
+        // cancels across a block); their bodies are optimized independently.
+        crate::control_flow::run_on_blocks(self, dag, properties)?;
+
         // Find and merge adjacent same-type rotations.
         // Process one merge per iteration to avoid stale NodeIndex references.
         // petgraph's remove_node uses swap-remove, which invalidates the last

@@ -66,6 +66,9 @@ pub enum Statement {
         body: Vec<Statement>,
     },
 
+    /// Alias declaration: `let name = <bit-register expression>;`.
+    Alias { name: String, value: Expression },
+
     /// Classical assignment.
     Assignment {
         target: String,
@@ -202,8 +205,10 @@ pub enum Expression {
     Tau,
     /// Euler's number.
     Euler,
-    /// Negation.
+    /// Arithmetic negation (`-x`).
     Neg(Box<Expression>),
+    /// Logical not (`!x`).
+    Not(Box<Expression>),
     /// Binary operation.
     BinOp {
         left: Box<Expression>,
@@ -216,6 +221,17 @@ pub enum Expression {
     Index {
         target: Box<Expression>,
         index: Box<Expression>,
+    },
+    /// Inclusive slice: `reg[start:end]`.
+    Slice {
+        target: Box<Expression>,
+        start: Box<Expression>,
+        end: Box<Expression>,
+    },
+    /// Set index: `reg[{i, j, ...}]`.
+    IndexSet {
+        target: Box<Expression>,
+        indices: Vec<Expression>,
     },
     /// Parenthesized expression.
     Paren(Box<Expression>),

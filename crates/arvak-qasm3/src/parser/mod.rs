@@ -31,6 +31,15 @@ pub fn parse_ast(source: &str) -> ParseResult<Program> {
 /// nested parentheses overflows the stack and aborts the process.
 pub(super) const MAX_EXPR_DEPTH: usize = 256;
 
+/// Maximum nesting depth of `if` statements (same as the IR's block limit).
+pub(super) const MAX_BLOCK_DEPTH: usize = arvak_ir::control_flow::MAX_BLOCK_DEPTH;
+
+/// Description of the supported control-flow subset, for error messages.
+pub(super) const CONTROL_FLOW_SUBSET: &str = "supported classical control flow is \
+    `if (cond) { ... } else { ... }` with cond one of `b`, `!b`, `b == 0|1|true|false`, \
+    `b != ...`, `reg == int`, `reg != int` (reg a register, slice `r[a:b]`, set `r[{i,j}]` \
+    or `let` alias)";
+
 /// Parser state.
 pub(super) struct Parser {
     pub(super) tokens: Vec<SpannedToken>,
@@ -39,6 +48,8 @@ pub(super) struct Parser {
     newline_offsets: Vec<usize>,
     /// Current expression recursion depth (guarded by `MAX_EXPR_DEPTH`).
     pub(super) expr_depth: usize,
+    /// Current `if` nesting depth (guarded by `MAX_BLOCK_DEPTH`).
+    pub(super) block_depth: usize,
 }
 
 #[allow(
@@ -77,6 +88,7 @@ impl Parser {
             pos: 0,
             newline_offsets,
             expr_depth: 0,
+            block_depth: 0,
         })
     }
 

@@ -296,6 +296,35 @@ Consolidates runs of 2-qubit gates into single custom gates for KAK-based
 resynthesis. Implemented, but not part of the default pipeline (see the
 note in `manager.rs`).
 
+## Classical feed-forward (if/else blocks)
+
+Every pass treats an `IfElse` block as an opaque barrier at the outer level
+(it is one DAG node on every qubit and clbit it touches, so nothing moves
+into, out of or across it) and transforms the bodies by recursion through
+one shared helper (`control_flow::map_blocks` / `run_on_blocks`). Passes
+never create, delete, merge or reorder blocks; a body that optimizes away
+leaves an empty block. A global phase produced inside a body is dropped.
+
+**Routing rule.** Let `L` be the layout when control reaches a block. Each
+body is routed from a copy of `L` and closed by a SWAP network on coupling
+edges that restores `L` (the shorter of the reversed routing SWAPs and a
+token-swapping network, `CouplingMap::permutation_swaps`). Both branches
+therefore exit with the layout they entered with, and the outer layout is
+unchanged by a block. SABRE routes the straight-line segments between
+blocks and emits each block strictly between them, so a block is never
+reordered against the measurement that feeds it. Only two-qubit *gates* are
+routed (`is_gate() && len == 2`); barriers, multi-qubit measurements and
+blocks are not.
+
+**Verification.** `VerifyCompilation` checks branch projections: for every
+assignment of branches (all `2^k` for `k ≤ 4` blocks, otherwise all-true,
+all-false and 14 seeded random ones) the circuits with each block replaced
+by its selected body must be equivalent, and the block structure and
+conditions must be unchanged.
+
+`NeutralAtomRouting` rejects circuits with blocks; `ConsolidateBlocks` treats
+a block as a boundary and does not recurse.
+
 ## Custom Passes
 
 ### Implementing a Custom Pass

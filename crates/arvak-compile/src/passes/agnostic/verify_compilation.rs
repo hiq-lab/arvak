@@ -113,7 +113,57 @@ impl Pass for VerifyCompilation {
     }
 
     fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
-        let num_virtual = self.before.num_qubits();
+        // Without control flow there is exactly one "branch".
+        if !self.before.has_control_flow() && !dag.has_control_flow() {
+            return self.verify_pair(&self.before, dag, properties);
+        }
+
+        // Branch-projection verification: compilation preserves the block
+        // structure one to one, so for every assignment of branches the
+        // projected circuits (each block replaced by its selected body)
+        // must be equivalent under the same layouts.
+        let conds_before = block_conditions(&self.before);
+        let conds_after = block_conditions(dag);
+        if conds_before != conds_after {
+            return Err(CompileError::PassFailed {
+                name: "VerifyCompilation".into(),
+                reason: format!(
+                    "compilation changed the if/else structure: {} block(s) before, {} after, \
+                     or their conditions differ",
+                    conds_before.len(),
+                    conds_after.len()
+                ),
+            });
+        }
+        for assignment in branch_assignments(conds_before.len()) {
+            let before = project(&self.before, &assignment)?;
+            let after = project(dag, &assignment)?;
+            self.verify_pair(&before, &after, properties)
+                .map_err(|e| match e {
+                    CompileError::PassFailed { name, reason } => CompileError::PassFailed {
+                        name,
+                        reason: format!("{reason} (branch assignment {assignment:?})"),
+                    },
+                    other => other,
+                })?;
+        }
+        Ok(())
+    }
+
+    fn should_run(&self, _dag: &CircuitDag, _properties: &PropertySet) -> bool {
+        true
+    }
+}
+
+impl VerifyCompilation {
+    /// Compare one (projected) before/after pair on random input states.
+    fn verify_pair(
+        &self,
+        before: &CircuitDag,
+        dag: &CircuitDag,
+        properties: &PropertySet,
+    ) -> CompileResult<()> {
+        let num_virtual = before.num_qubits();
 
         // After routing, the DAG uses physical qubit IDs which may span a
         // larger qubit space than the virtual circuit. Use the coupling map
@@ -142,7 +192,7 @@ impl Pass for VerifyCompilation {
             let psi = trial_state(trial, num_virtual);
 
             // Simulate the "before" circuit on virtual qubits.
-            let sv_before = simulate_dag(&self.before, num_virtual, psi.clone())?;
+            let sv_before = simulate_dag(before, num_virtual, psi.clone())?;
 
             let sv_after_virtual = if has_layout {
                 let init_layout = properties.initial_layout.as_ref().unwrap();
@@ -198,10 +248,92 @@ impl Pass for VerifyCompilation {
 
         Ok(())
     }
+}
 
-    fn should_run(&self, _dag: &CircuitDag, _properties: &PropertySet) -> bool {
-        true
+/// Conditions of every block in pre-order (a block, then the blocks in its
+/// true body, then those in its false body).
+fn block_conditions(dag: &CircuitDag) -> Vec<arvak_ir::Condition> {
+    fn walk(ops: &[arvak_ir::Instruction], out: &mut Vec<arvak_ir::Condition>) {
+        for inst in ops {
+            if let Some(b) = inst.as_if_else() {
+                out.push(b.condition.clone());
+                walk(&b.true_body, out);
+                walk(&b.false_body, out);
+            }
+        }
     }
+    let ops: Vec<_> = dag.topological_ops().map(|(_, i)| i.clone()).collect();
+    let mut out = Vec::new();
+    walk(&ops, &mut out);
+    out
+}
+
+fn count_blocks(ops: &[arvak_ir::Instruction]) -> usize {
+    ops.iter()
+        .filter_map(arvak_ir::Instruction::as_if_else)
+        .map(|b| 1 + count_blocks(&b.true_body) + count_blocks(&b.false_body))
+        .sum()
+}
+
+/// Branch assignments to check: all `2^k` for `k ≤ 4`, otherwise all-true,
+/// all-false and 14 seeded random ones.
+fn branch_assignments(k: usize) -> Vec<Vec<bool>> {
+    if k <= 4 {
+        return (0..1usize << k)
+            .map(|m| (0..k).map(|i| m >> i & 1 == 1).collect())
+            .collect();
+    }
+    let mut out = vec![vec![true; k], vec![false; k]];
+    let mut x = 0xB10C_u64;
+    for _ in 0..14 {
+        out.push(
+            (0..k)
+                .map(|_| {
+                    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = x;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    (z ^ (z >> 31)) & 1 == 1
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
+/// `dag` with every block replaced by the body selected by `assignment`
+/// (indexed in the pre-order of [`block_conditions`]).
+fn project(dag: &CircuitDag, assignment: &[bool]) -> CompileResult<CircuitDag> {
+    fn walk(
+        ops: &[arvak_ir::Instruction],
+        assignment: &[bool],
+        next: &mut usize,
+        out: &mut Vec<arvak_ir::Instruction>,
+    ) {
+        for inst in ops {
+            if let Some(b) = inst.as_if_else() {
+                let take_true = assignment[*next];
+                *next += 1;
+                if take_true {
+                    walk(&b.true_body, assignment, next, out);
+                    *next += count_blocks(&b.false_body);
+                } else {
+                    *next += count_blocks(&b.true_body);
+                    walk(&b.false_body, assignment, next, out);
+                }
+            } else {
+                out.push(inst.clone());
+            }
+        }
+    }
+    let ops: Vec<_> = dag.topological_ops().map(|(_, i)| i.clone()).collect();
+    let mut flat = Vec::new();
+    walk(&ops, assignment, &mut 0, &mut flat);
+    let mut projected = crate::control_flow::empty_like(dag);
+    for inst in flat {
+        projected.apply(inst)?;
+    }
+    Ok(projected)
 }
 
 /// Map a virtual-qubit basis state index to physical-qubit space.
@@ -337,6 +469,13 @@ fn simulate_dag(
             }
             InstructionKind::NoiseChannel { .. } => {
                 // Skip noise channels for equivalence checking.
+            }
+            InstructionKind::IfElse(_) => {
+                // Blocks are resolved by branch projection before simulation.
+                return Err(CompileError::PassFailed {
+                    name: "VerifyCompilation".into(),
+                    reason: "internal: unprojected if/else block".into(),
+                });
             }
         }
     }

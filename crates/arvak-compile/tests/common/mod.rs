@@ -298,9 +298,28 @@ pub fn compile(
     Ok((dag, props))
 }
 
+/// Instructions of `dag` in program order, with the bodies of `if`/`else`
+/// blocks flattened in after each block (pre-order).
+pub fn all_ops(dag: &CircuitDag) -> Vec<Instruction> {
+    fn walk(ops: &[Instruction], out: &mut Vec<Instruction>) {
+        for inst in ops {
+            out.push(inst.clone());
+            if let Some(b) = inst.as_if_else() {
+                walk(&b.true_body, out);
+                walk(&b.false_body, out);
+            }
+        }
+    }
+    let ops: Vec<Instruction> = dag.topological_ops().map(|(_, i)| i.clone()).collect();
+    let mut out = Vec::new();
+    walk(&ops, &mut out);
+    out
+}
+
 /// Every multi-qubit gate acts on a coupled pair; nothing wider than 2q.
+/// Recurses into `if`/`else` bodies.
 pub fn assert_coupling(dag: &CircuitDag, cmap: &CouplingMap, label: &str) {
-    for (_, inst) in dag.topological_ops() {
+    for inst in &all_ops(dag) {
         if let InstructionKind::Gate(_) = &inst.kind {
             assert!(
                 inst.qubits.len() <= 2,
@@ -329,7 +348,7 @@ pub fn assert_coupling(dag: &CircuitDag, cmap: &CouplingMap, label: &str) {
 }
 
 pub fn assert_basis(dag: &CircuitDag, basis: &BasisGates, label: &str) {
-    for (_, inst) in dag.topological_ops() {
+    for inst in &all_ops(dag) {
         if let InstructionKind::Gate(g) = &inst.kind {
             assert!(
                 basis.contains(g.name()),
@@ -439,8 +458,8 @@ pub fn assert_outcome_semantics(
     if map.len() > max_compact {
         return false;
     }
-    let want = refsim::outcome_distribution(original, &refsim::identity_map(n), n, None);
-    let got = refsim::outcome_distribution(compiled, &map, map.len(), None);
+    let want = refsim::outcome_distribution(original, &refsim::identity_map(n), n);
+    let got = refsim::outcome_distribution(compiled, &map, map.len());
     let d = refsim::tvd(&want, &got);
     assert!(
         // Euler-angle resynthesis legitimately contributes ~1e-8.
@@ -450,10 +469,17 @@ pub fn assert_outcome_semantics(
     true
 }
 
-/// Multiset of (op name, parameter bits, clbits) over all non-SWAP ops.
+/// Multiset of (op name, parameter bits, clbits) over all non-SWAP ops,
+/// including the ops inside `if`/`else` bodies (blocks are keyed by their
+/// condition).
 pub fn op_multiset(dag: &CircuitDag) -> BTreeMap<String, usize> {
+    op_multiset_of(&all_ops(dag))
+}
+
+/// [`op_multiset`] of an instruction list (blocks are NOT expanded here).
+pub fn op_multiset_of(ops: &[Instruction]) -> BTreeMap<String, usize> {
     let mut m = BTreeMap::new();
-    for (_, inst) in dag.topological_ops() {
+    for inst in ops {
         let key = match &inst.kind {
             InstructionKind::Gate(g) => {
                 if matches!(g.kind, GateKind::Standard(StandardGate::Swap)) {
@@ -471,6 +497,7 @@ pub fn op_multiset(dag: &CircuitDag) -> BTreeMap<String, usize> {
             }
             InstructionKind::Measure => format!("measure->{:?}", inst.clbits),
             InstructionKind::Barrier => format!("barrier/{}", inst.qubits.len()),
+            InstructionKind::IfElse(b) => format!("if_else<{:?}>", b.condition),
             other => format!("{other:?}"),
         };
         *m.entry(key).or_insert(0) += 1;
@@ -478,8 +505,114 @@ pub fn op_multiset(dag: &CircuitDag) -> BTreeMap<String, usize> {
     m
 }
 
+/// Number of ops named `name`, including those inside `if`/`else` bodies.
 pub fn count_name(dag: &CircuitDag, name: &str) -> usize {
-    dag.topological_ops()
-        .filter(|(_, i)| i.name() == name)
-        .count()
+    all_ops(dag).iter().filter(|i| i.name() == name).count()
+}
+
+/// Random circuit with `if`/`else` feed-forward blocks.
+///
+/// Top-level ops are 1q/2q/3q gates, barriers, measurements and resets
+/// (like [`random_circuit`]); with probability `if_pct` an op is a block
+/// whose condition reads bits measured earlier (a random bit of either
+/// polarity, or a register over a random subset of them). Bodies hold 1q/2q
+/// gates on arbitrary (typically non-adjacent) qubits, measurements, resets
+/// and, up to `max_depth`, nested blocks. The number of measure/reset ops
+/// is capped by `opts.max_nonunitary` (branching cost of the oracle).
+pub fn random_ff_circuit(rng: &mut Rng, opts: GenOpts, if_pct: usize, max_depth: usize) -> Circuit {
+    let mut c = Circuit::with_size("ff", opts.n as u32, opts.num_clbits as u32);
+    let mut budget = opts.max_nonunitary;
+    let mut measured: Vec<u32> = Vec::new();
+    for _ in 0..opts.ops {
+        let roll = rng.below(100);
+        let inst = if roll < if_pct && opts.num_clbits > 0 {
+            ff_block(rng, &opts, &mut budget, &mut measured, 1, max_depth)
+        } else {
+            ff_op(rng, &opts, &mut budget, &mut measured, true)
+        };
+        c.dag_mut().apply(inst).unwrap();
+    }
+    c
+}
+
+fn ff_op(
+    rng: &mut Rng,
+    o: &GenOpts,
+    budget: &mut usize,
+    measured: &mut Vec<u32>,
+    allow_3q: bool,
+) -> Instruction {
+    let roll = rng.below(100);
+    if roll < o.barrier_pct {
+        let k = 1 + rng.below(o.n);
+        return Instruction::barrier(distinct(rng, o.n, k));
+    }
+    if *budget > 0 && o.num_clbits > 0 && roll < o.barrier_pct + o.measure_pct {
+        *budget -= 1;
+        let cb = rng.below(o.num_clbits) as u32;
+        measured.push(cb);
+        return Instruction::measure(QubitId(rng.below(o.n) as u32), ClbitId(cb));
+    }
+    if *budget > 0 && roll < o.barrier_pct + o.measure_pct + o.reset_pct {
+        *budget -= 1;
+        return Instruction::reset(QubitId(rng.below(o.n) as u32));
+    }
+    let g = loop {
+        let g = std_gate(rng.below(NUM_STD_GATES), rng);
+        let k = g.num_qubits() as usize;
+        if k <= o.n && (allow_3q || k <= 2) {
+            break g;
+        }
+    };
+    let qs = distinct(rng, o.n, g.num_qubits() as usize);
+    Instruction::gate(g, qs)
+}
+
+fn ff_block(
+    rng: &mut Rng,
+    o: &GenOpts,
+    budget: &mut usize,
+    measured: &mut Vec<u32>,
+    depth: usize,
+    max_depth: usize,
+) -> Instruction {
+    use arvak_ir::Condition;
+    // Read bits measured so far when possible (unmeasured bits read 0).
+    let pick = |rng: &mut Rng, measured: &[u32]| -> u32 {
+        if !measured.is_empty() && rng.below(4) != 0 {
+            measured[rng.below(measured.len())]
+        } else {
+            rng.below(o.num_clbits) as u32
+        }
+    };
+    let condition = if o.num_clbits == 1 || rng.below(2) == 0 {
+        Condition::bit(ClbitId(pick(rng, measured)), rng.below(2) == 0)
+    } else {
+        let width = 2 + rng.below(o.num_clbits - 1);
+        let mut pool: Vec<u32> = (0..o.num_clbits as u32).collect();
+        let bits: Vec<ClbitId> = (0..width)
+            .map(|_| ClbitId(pool.swap_remove(rng.below(pool.len()))))
+            .collect();
+        let value = rng.next_u64() & ((1u64 << width) - 1);
+        Condition::register(bits, value).unwrap()
+    };
+    let body = |rng: &mut Rng, budget: &mut usize, measured: &mut Vec<u32>| {
+        let len = 1 + rng.below(4);
+        (0..len)
+            .map(|_| {
+                if depth < max_depth && rng.below(100) < 15 {
+                    ff_block(rng, o, budget, measured, depth + 1, max_depth)
+                } else {
+                    ff_op(rng, o, budget, measured, false)
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let t = body(rng, budget, measured);
+    let f = if rng.below(2) == 0 {
+        vec![]
+    } else {
+        body(rng, budget, measured)
+    };
+    Instruction::if_else(condition, t, f).unwrap()
 }

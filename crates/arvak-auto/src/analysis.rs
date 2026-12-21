@@ -90,11 +90,28 @@ pub fn analyze_uncomputation(
 
     // Find measured qubits
     for (_idx, inst) in dag.topological_ops() {
-        if let InstructionKind::Measure = &inst.kind {
-            for &qubit in &inst.qubits {
-                analysis.measured_qubits.insert(qubit);
-                analysis.non_uncomputable.insert(qubit);
+        match &inst.kind {
+            InstructionKind::Measure => {
+                for &qubit in &inst.qubits {
+                    analysis.measured_qubits.insert(qubit);
+                    analysis.non_uncomputable.insert(qubit);
+                }
             }
+            // Qubits touched by a measurement-conditioned block cannot be
+            // uncomputed by inversion; measurements inside count as such.
+            InstructionKind::IfElse(block) => {
+                for &qubit in &inst.qubits {
+                    analysis.non_uncomputable.insert(qubit);
+                }
+                for body_inst in block.true_body.iter().chain(&block.false_body) {
+                    if body_inst.is_measure() {
+                        analysis
+                            .measured_qubits
+                            .extend(body_inst.qubits.iter().copied());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -163,8 +180,10 @@ pub fn find_reversible_ops(circuit: &Circuit) -> Vec<usize> {
             }
             InstructionKind::Measure
             | InstructionKind::Reset
-            | InstructionKind::NoiseChannel { .. } => {
-                // Non-reversible operations / non-unitary annotations
+            | InstructionKind::NoiseChannel { .. }
+            | InstructionKind::IfElse(_) => {
+                // Non-reversible operations / non-unitary annotations /
+                // measurement-conditioned blocks
             }
             InstructionKind::Shuttle { .. } => {
                 // Shuttling is reversible (swap zones)

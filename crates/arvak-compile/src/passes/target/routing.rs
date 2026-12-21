@@ -4,7 +4,7 @@ use arvak_ir::{CircuitDag, Instruction, QubitId, StandardGate};
 
 use crate::error::{CompileError, CompileResult};
 use crate::pass::{Pass, PassKind};
-use crate::property::PropertySet;
+use crate::property::{CouplingMap, Layout, PropertySet};
 
 /// Basic routing pass.
 ///
@@ -27,7 +27,6 @@ impl Pass for BasicRouting {
         PassKind::Transformation
     }
 
-    #[allow(clippy::similar_names, clippy::cast_possible_truncation)]
     fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
         let coupling_map = properties
             .coupling_map
@@ -45,6 +44,8 @@ impl Pass for BasicRouting {
             .map(|(_, inst)| inst.clone())
             .collect();
 
+        let (routed, _) = route_seq(&ops, layout, coupling_map)?;
+
         // Build a new DAG with physical qubit wires spanning the whole
         // device. Wires are labelled by physical position; covering
         // 0..num_qubits keeps the circuit's qubit count consistent with the
@@ -53,63 +54,16 @@ impl Pass for BasicRouting {
         for physical in 0..coupling_map.num_qubits() {
             new_dag.add_qubit(QubitId(physical));
         }
-        for clbit in dag.clbits().collect::<Vec<_>>() {
+        let mut clbits: Vec<_> = dag.clbits().collect();
+        clbits.sort_unstable();
+        for clbit in clbits {
             new_dag.add_clbit(clbit);
         }
-
-        for inst in ops {
-            // Barriers are not gates: they never need adjacent qubits.
-            if inst.qubits.len() == 2 && !inst.is_barrier() {
-                let q0 = inst.qubits[0];
-                let q1 = inst.qubits[1];
-                let p0 = layout.get_physical(q0).ok_or(CompileError::MissingLayout)?;
-                let p1 = layout.get_physical(q1).ok_or(CompileError::MissingLayout)?;
-
-                if !coupling_map.is_connected(p0, p1) {
-                    let path =
-                        coupling_map
-                            .shortest_path(p0, p1)
-                            .ok_or(CompileError::RoutingFailed {
-                                qubit1: p0,
-                                qubit2: p1,
-                            })?;
-
-                    // Insert SWAPs along the path (except the last edge which is the gate).
-                    // SWAPs use physical wire labels so they operate on the correct
-                    // hardware qubits.
-                    for i in 0..path.len() - 2 {
-                        let swap_p1 = path[i];
-                        let swap_p2 = path[i + 1];
-
-                        // Ensure physical wires exist in the new DAG
-                        new_dag.add_qubit(QubitId(swap_p1));
-                        new_dag.add_qubit(QubitId(swap_p2));
-
-                        new_dag
-                            .apply(Instruction::two_qubit_gate(
-                                StandardGate::Swap,
-                                QubitId(swap_p1),
-                                QubitId(swap_p2),
-                            ))
-                            .map_err(CompileError::Ir)?;
-                        layout.swap(swap_p1, swap_p2);
-                    }
-                }
+        for inst in routed {
+            for &q in &inst.qubits {
+                new_dag.add_qubit(q);
             }
-
-            // Remap instruction qubits from logical to physical positions.
-            let mut remapped = inst;
-            remapped.qubits = remapped
-                .qubits
-                .iter()
-                .map(|&q| {
-                    let p = layout.get_physical(q).ok_or(CompileError::MissingLayout)?;
-                    // Ensure physical wire exists (handles ancilla paths)
-                    new_dag.add_qubit(QubitId(p));
-                    Ok(QubitId(p))
-                })
-                .collect::<CompileResult<Vec<_>>>()?;
-            new_dag.apply(remapped).map_err(CompileError::Ir)?;
+            new_dag.apply(inst).map_err(CompileError::Ir)?;
         }
 
         new_dag.set_global_phase(dag.global_phase());
@@ -122,6 +76,80 @@ impl Pass for BasicRouting {
     fn should_run(&self, _dag: &CircuitDag, properties: &PropertySet) -> bool {
         properties.coupling_map.is_some() && properties.layout.is_some()
     }
+}
+
+/// Route a sequence of logical instructions, updating `layout`.
+///
+/// Returns the physical instructions and the routing SWAPs inserted at
+/// this level, in order. `if`/`else` blocks are routed by
+/// [`route_block`](crate::control_flow::route_block): each body from the
+/// layout at block entry, closed by a SWAP network restoring it, so the
+/// layout after a block equals the layout before it.
+#[allow(clippy::similar_names)]
+fn route_seq(
+    ops: &[Instruction],
+    layout: &mut Layout,
+    coupling_map: &CouplingMap,
+) -> CompileResult<crate::control_flow::RoutedSeq> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut swaps = Vec::new();
+    for inst in ops {
+        if inst.is_if_else() {
+            let routed =
+                crate::control_flow::route_block(inst, layout, coupling_map, &mut |body, l| {
+                    route_seq(body, l, coupling_map)
+                })?;
+            out.push(routed);
+            continue;
+        }
+        // Only two-qubit *gates* need adjacent qubits (not barriers,
+        // multi-qubit measurements or blocks).
+        if inst.is_gate() && inst.qubits.len() == 2 {
+            let p0 = layout
+                .get_physical(inst.qubits[0])
+                .ok_or(CompileError::MissingLayout)?;
+            let p1 = layout
+                .get_physical(inst.qubits[1])
+                .ok_or(CompileError::MissingLayout)?;
+
+            if !coupling_map.is_connected(p0, p1) {
+                let path =
+                    coupling_map
+                        .shortest_path(p0, p1)
+                        .ok_or(CompileError::RoutingFailed {
+                            qubit1: p0,
+                            qubit2: p1,
+                        })?;
+
+                // Insert SWAPs along the path (except the last edge which is
+                // the gate), on physical wire labels.
+                for w in path.windows(2).take(path.len() - 2) {
+                    out.push(Instruction::two_qubit_gate(
+                        StandardGate::Swap,
+                        QubitId(w[0]),
+                        QubitId(w[1]),
+                    ));
+                    swaps.push((w[0], w[1]));
+                    layout.swap(w[0], w[1]);
+                }
+            }
+        }
+
+        // Remap instruction qubits from logical to physical positions.
+        let mut remapped = inst.clone();
+        remapped.qubits = remapped
+            .qubits
+            .iter()
+            .map(|&q| {
+                layout
+                    .get_physical(q)
+                    .map(QubitId)
+                    .ok_or(CompileError::MissingLayout)
+            })
+            .collect::<CompileResult<Vec<_>>>()?;
+        out.push(remapped);
+    }
+    Ok((out, swaps))
 }
 
 /// Find shortest path between two physical qubits (legacy BFS, kept for tests).

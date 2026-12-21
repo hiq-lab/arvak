@@ -63,16 +63,26 @@ impl Pass for DenseLayout {
         let mut interactions: FxHashMap<(QubitId, QubitId), u32> = FxHashMap::default();
         let mut qubit_interaction_count: FxHashMap<QubitId, u32> = FxHashMap::default();
 
-        for (_, inst) in dag.topological_ops() {
-            if inst.qubits.len() == 2 {
-                let q0 = inst.qubits[0];
-                let q1 = inst.qubits[1];
-                let key = if q0.0 <= q1.0 { (q0, q1) } else { (q1, q0) };
-                *interactions.entry(key).or_insert(0) += 1;
-                *qubit_interaction_count.entry(q0).or_insert(0) += 1;
-                *qubit_interaction_count.entry(q1).or_insert(0) += 1;
+        // Two-qubit *gates* only: a block or barrier that happens to have
+        // two operands is not an interaction. Gates inside `if`/`else`
+        // bodies count (once per occurrence, whichever branch runs).
+        let mut count = |dag: &CircuitDag| {
+            for (_, inst) in dag.topological_ops() {
+                if inst.is_gate() && inst.qubits.len() == 2 {
+                    let q0 = inst.qubits[0];
+                    let q1 = inst.qubits[1];
+                    let key = if q0.0 <= q1.0 { (q0, q1) } else { (q1, q0) };
+                    *interactions.entry(key).or_insert(0) += 1;
+                    *qubit_interaction_count.entry(q0).or_insert(0) += 1;
+                    *qubit_interaction_count.entry(q1).or_insert(0) += 1;
+                }
             }
-        }
+        };
+        count(dag);
+        crate::control_flow::for_each_body(dag, &mut |body| {
+            count(body);
+            Ok(())
+        })?;
 
         // If no two-qubit gates, trivial layout is fine.
         if interactions.is_empty() {

@@ -102,6 +102,7 @@
 //! }
 //! ```
 
+pub(crate) mod control_flow;
 pub mod error;
 pub mod manager;
 pub mod pass;

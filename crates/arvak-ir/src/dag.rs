@@ -193,18 +193,9 @@ impl CircuitDag {
             _ => None,
         };
 
-        // Reject classically-conditioned gates: nothing downstream (DAG
-        // edges, passes, emitters) honours `Gate::condition`, so accepting
-        // one would silently drop the condition.
-        if let InstructionKind::Gate(gate) = &instruction.kind {
-            if let Some(cond) = &gate.condition {
-                return Err(IrError::UnsupportedCondition {
-                    gate_name: gate.name().to_string(),
-                    register: cond.register.clone(),
-                    value: cond.value,
-                });
-            }
-        }
+        // `if`/`else` blocks: closure invariant, condition, body
+        // instructions (recursively), nesting depth.
+        crate::control_flow::validate_structure(instruction, 0)?;
 
         // Validate gate arity matches qubit count
         if let InstructionKind::Gate(gate) = &instruction.kind {
@@ -511,6 +502,29 @@ impl CircuitDag {
             .collect();
 
         let replacement: Vec<Instruction> = replacement.into_iter().collect();
+        // A block may only be replaced by (or replace) instructions covering
+        // the same wires; otherwise ordering against the block's closure is
+        // lost.
+        let touches_block = old.is_if_else() || replacement.iter().any(Instruction::is_if_else);
+        if touches_block {
+            let mut q: Vec<QubitId> = replacement.iter().flat_map(|i| i.qubits.clone()).collect();
+            let mut c: Vec<ClbitId> = replacement.iter().flat_map(|i| i.clbits.clone()).collect();
+            q.sort_unstable();
+            q.dedup();
+            c.sort_unstable();
+            c.dedup();
+            let mut oq = old.qubits.clone();
+            let mut oc = old.clbits.clone();
+            oq.sort_unstable();
+            oc.sort_unstable();
+            if q != oq || c != oc {
+                return Err(IrError::InvalidControlFlow(
+                    "substitute_node: an if_else block can only be exchanged for \
+                     instructions covering exactly the same qubits and clbits"
+                        .into(),
+                ));
+            }
+        }
         for inst in &replacement {
             self.validate_instruction(inst)?;
             let foreign = inst
@@ -573,6 +587,23 @@ impl CircuitDag {
             }
         }
         Ok(new_nodes)
+    }
+
+    /// Whether any operation is an `if`/`else` block.
+    pub fn has_control_flow(&self) -> bool {
+        self.graph
+            .node_weights()
+            .any(|n| matches!(n, DagNode::Op(i) if i.is_if_else()))
+    }
+
+    /// Maximum `if`/`else` nesting depth (0 without blocks).
+    pub fn max_block_depth(&self) -> usize {
+        self.graph
+            .node_weights()
+            .filter_map(|n| n.instruction().and_then(Instruction::as_if_else))
+            .map(crate::control_flow::IfElse::depth)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Get the number of qubits.
@@ -800,7 +831,16 @@ impl CircuitDag {
             }
         }
 
-        // 6. Check all operation nodes are reachable from some In node.
+        // 6. Every block's stored operands match its bodies.
+        for node in self.graph.node_weights() {
+            if let DagNode::Op(inst) = node {
+                if inst.is_if_else() {
+                    crate::control_flow::validate_structure(inst, 0)?;
+                }
+            }
+        }
+
+        // 7. Check all operation nodes are reachable from some In node.
         // A successful toposort already visits all nodes in the graph, so
         // if it succeeds (which it does since we checked acyclicity above),
         // all nodes are reachable. We only need to verify the sorted set
@@ -1115,16 +1155,117 @@ mod tests {
         assert_eq!(dag.num_ops(), 1, "failed substitution must not mutate");
     }
 
-    /// Conditioned gates used to be accepted and then silently executed
-    /// unconditionally (no clbit edges, dropped by translation and emitters).
-    #[test]
-    fn test_conditioned_gate_is_rejected() {
-        use crate::gate::{ClassicalCondition, Gate};
+    fn block_dag() -> CircuitDag {
         let mut dag = CircuitDag::new();
-        dag.add_qubit(QubitId(0));
-        let g = Gate::standard(StandardGate::X).with_condition(ClassicalCondition::new("c", 1));
-        let err = dag.apply(Instruction::gate(g, [QubitId(0)])).unwrap_err();
-        assert!(matches!(err, IrError::UnsupportedCondition { .. }), "{err}");
+        for q in 0..3 {
+            dag.add_qubit(QubitId(q));
+        }
+        for c in 0..2 {
+            dag.add_clbit(ClbitId(c));
+        }
+        dag
+    }
+
+    fn if_x(cond_clbit: u32, q: u32) -> Instruction {
+        Instruction::if_else(
+            crate::control_flow::Condition::bit(ClbitId(cond_clbit), true),
+            vec![Instruction::single_qubit_gate(StandardGate::X, QubitId(q))],
+            vec![],
+        )
+        .unwrap()
+    }
+
+    /// A block conditioned on c0 is ordered after the measurement that
+    /// writes c0 and before a later measurement into c0, even though it
+    /// acts on a different qubit.
+    #[test]
+    fn test_block_orders_against_its_condition_clbit() {
+        let mut dag = block_dag();
+        dag.apply(Instruction::measure(QubitId(0), ClbitId(0)))
+            .unwrap();
+        // Independent op on another wire, applied after the block in program
+        // order but free to commute.
+        let blk = dag.apply(if_x(0, 2)).unwrap();
+        dag.apply(Instruction::measure(QubitId(1), ClbitId(0)))
+            .unwrap();
+        dag.verify_integrity().unwrap();
+        let order = names(&dag);
+        assert_eq!(order, vec!["measure[0]", "if_else[2]", "measure[1]"]);
+        // The block node has a clbit edge in from the first measure and out
+        // to the second.
+        let preds: Vec<_> = dag
+            .graph()
+            .edges_directed(blk, Direction::Incoming)
+            .map(|e| e.weight().wire)
+            .collect();
+        assert!(preds.contains(&WireId::Clbit(ClbitId(0))));
+        assert!(dag.has_control_flow());
+        assert_eq!(dag.max_block_depth(), 1);
+        assert_eq!(dag.num_ops(), 3);
+        assert_eq!(dag.depth(), 3);
+    }
+
+    #[test]
+    fn test_two_blocks_on_same_clbit_stay_ordered() {
+        let mut dag = block_dag();
+        dag.apply(if_x(1, 0)).unwrap();
+        dag.apply(if_x(1, 2)).unwrap();
+        let order: Vec<_> = dag
+            .topological_ops()
+            .map(|(_, i)| i.qubits.clone())
+            .collect();
+        assert_eq!(order, vec![vec![QubitId(0)], vec![QubitId(2)]]);
+        // They share the clbit wire, so they are not parallel.
+        assert_eq!(dag.depth(), 2);
+    }
+
+    #[test]
+    fn test_hand_built_block_with_wrong_operands_is_rejected() {
+        let mut dag = block_dag();
+        let mut inst = if_x(0, 2);
+        inst.qubits = vec![QubitId(1)];
+        let err = dag.apply(inst).unwrap_err();
+        assert!(matches!(err, IrError::InvalidControlFlow(_)), "{err}");
+        let mut inst = if_x(0, 2);
+        inst.clbits = vec![];
+        assert!(dag.apply(inst).is_err());
         assert_eq!(dag.num_ops(), 0);
+    }
+
+    #[test]
+    fn test_block_with_unknown_clbit_is_rejected() {
+        let mut dag = block_dag();
+        let err = dag.apply(if_x(9, 0)).unwrap_err();
+        assert!(matches!(err, IrError::ClbitNotFound { .. }), "{err}");
+    }
+
+    #[test]
+    fn test_block_serde_roundtrip() {
+        let inner = if_x(1, 0);
+        let outer = Instruction::if_else(
+            crate::control_flow::Condition::register([ClbitId(0), ClbitId(1)], 2).unwrap(),
+            vec![inner, Instruction::measure(QubitId(1), ClbitId(1))],
+            vec![Instruction::reset(QubitId(2))],
+        )
+        .unwrap();
+        let json = serde_json::to_string(&outer).unwrap();
+        let back: Instruction = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, outer);
+        let mut dag = block_dag();
+        dag.apply(back).unwrap();
+        dag.verify_integrity().unwrap();
+        assert_eq!(dag.max_block_depth(), 2);
+    }
+
+    #[test]
+    fn test_substitute_block_requires_same_closure() {
+        let mut dag = block_dag();
+        let n = dag.apply(if_x(0, 2)).unwrap();
+        let err = dag.substitute_node(
+            n,
+            [Instruction::single_qubit_gate(StandardGate::X, QubitId(2))],
+        );
+        assert!(err.is_err());
+        assert_eq!(dag.num_ops(), 1);
     }
 }

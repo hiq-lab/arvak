@@ -222,9 +222,6 @@ pub fn apply_matrix(sv: &mut [C], m: &[C], qs: &[usize]) {
     }
 }
 
-/// Resolves a condition register name to its value given the clbit word.
-pub type CondResolver = dyn Fn(&str, u64) -> u64;
-
 /// Qubit-id → compact simulation index.
 pub type QubitMap = BTreeMap<u32, usize>;
 
@@ -266,10 +263,6 @@ pub fn apply_dag(sv: &mut [C], dag: &CircuitDag, map: &QubitMap, with_phase: boo
     for (_, inst) in dag.topological_ops() {
         match &inst.kind {
             InstructionKind::Gate(g) => {
-                assert!(
-                    g.condition.is_none(),
-                    "apply_dag: conditioned gate needs outcome_distribution"
-                );
                 let qs: Vec<usize> = inst.qubits.iter().map(|q| map[&q.0]).collect();
                 apply_matrix(sv, &gate_matrix(&g.kind), &qs);
             }
@@ -330,27 +323,22 @@ pub fn exact_distance(a: &[C], b: &[C]) -> f64 {
 }
 
 /// Exact classical-outcome distribution of a circuit with measurements,
-/// resets and (optionally) classically-conditioned gates, starting from
-/// `|0…0⟩`. Keys are clbit values with clbit `k` at bit `k`.
+/// resets and `if`/`else` feed-forward blocks, starting from `|0…0⟩`.
+/// Keys are clbit values with clbit `k` at bit `k`.
 ///
-/// `cond_value(register, clbits)` resolves a `ClassicalCondition`'s
-/// register to the integer currently held in it; pass `None` if the circuit
-/// has no conditioned gates.
-pub fn outcome_distribution(
-    dag: &CircuitDag,
-    map: &QubitMap,
-    n: usize,
-    cond_value: Option<&CondResolver>,
-) -> BTreeMap<u64, f64> {
+/// Blocks are resolved by exact branch enumeration: each condition is
+/// evaluated on the clbit word of the current branch when control reaches
+/// the block (unmeasured bits read 0), and the selected body is spliced in
+/// front of the remaining program.
+pub fn outcome_distribution(dag: &CircuitDag, map: &QubitMap, n: usize) -> BTreeMap<u64, f64> {
     let ops: Vec<arvak_ir::Instruction> = dag.topological_ops().map(|(_, i)| i.clone()).collect();
     let mut sv = vec![ZERO; 1 << n];
     sv[0] = ONE;
     let mut out = BTreeMap::new();
-    branch(&ops, 0, sv, 0, 1.0, map, cond_value, &mut out);
+    branch(&ops, 0, sv, 0, 1.0, map, &mut out);
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn branch(
     ops: &[arvak_ir::Instruction],
     start: usize,
@@ -358,7 +346,6 @@ fn branch(
     clbits: u64,
     prob: f64,
     map: &QubitMap,
-    cond_value: Option<&CondResolver>,
     out: &mut BTreeMap<u64, f64>,
 ) {
     if prob < 1e-12 {
@@ -368,14 +355,20 @@ fn branch(
         let inst = &ops[idx];
         match &inst.kind {
             InstructionKind::Gate(g) => {
-                if let Some(cond) = &g.condition {
-                    let resolve = cond_value.expect("conditioned gate without resolver");
-                    if resolve(&cond.register, clbits) != cond.value {
-                        continue;
-                    }
-                }
                 let qs: Vec<usize> = inst.qubits.iter().map(|q| map[&q.0]).collect();
                 apply_matrix(&mut sv, &gate_matrix(&g.kind), &qs);
+            }
+            InstructionKind::IfElse(block) => {
+                let taken = block.condition.evaluate(|c| (clbits >> c.0) & 1 == 1);
+                let body = if taken {
+                    &block.true_body
+                } else {
+                    &block.false_body
+                };
+                let mut rest: Vec<arvak_ir::Instruction> = body.clone();
+                rest.extend_from_slice(&ops[idx + 1..]);
+                branch(&rest, 0, sv, clbits, prob, map, out);
+                return;
             }
             InstructionKind::Measure | InstructionKind::Reset => {
                 let is_measure = matches!(inst.kind, InstructionKind::Measure);
@@ -413,7 +406,7 @@ fn branch(
                         let k = inst.clbits[0].0;
                         cb = (cb & !(1u64 << k)) | ((outcome as u64) << k);
                     }
-                    branch(ops, idx + 1, next, cb, prob * p, map, cond_value, out);
+                    branch(ops, idx + 1, next, cb, prob * p, map, out);
                 }
                 return;
             }

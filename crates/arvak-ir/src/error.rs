@@ -52,23 +52,18 @@ pub enum IrError {
     #[error("Cannot perform operation on parameterized circuit")]
     ParameterizedCircuit,
 
-    /// Classically-conditioned gates are not supported by the DAG.
-    ///
-    /// The DAG has no dependency edges from a condition's register to the
-    /// gate, and no compiler pass or emitter honours `Gate::condition`, so
-    /// accepting such a gate would silently turn it into an unconditional
-    /// one (or reorder it before the measurement it depends on).
-    #[error(
-        "Gate '{gate_name}' carries a classical condition ({register} == {value}); \
-         classically-conditioned gates are not supported"
-    )]
-    UnsupportedCondition {
-        /// Name of the gate.
-        gate_name: String,
-        /// Condition register.
-        register: String,
-        /// Condition value.
-        value: u64,
+    /// A malformed `if`/`else` block (bad condition, inconsistent
+    /// operands, forbidden body instruction).
+    #[error("Invalid control flow: {0}")]
+    InvalidControlFlow(String),
+
+    /// `if`/`else` blocks nested deeper than supported.
+    #[error("if/else blocks nested {depth} deep; at most {max} levels are supported")]
+    ControlFlowTooDeep {
+        /// Nesting depth reached.
+        depth: usize,
+        /// Maximum supported depth.
+        max: usize,
     },
 
     /// Duplicate qubit in operation.

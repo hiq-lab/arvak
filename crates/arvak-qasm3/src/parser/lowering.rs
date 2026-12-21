@@ -1,8 +1,9 @@
 //! AST-to-Circuit lowering for QASM3.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use arvak_ir::{Circuit, ClbitId, ParameterExpression, QubitId};
+use arvak_ir::{Circuit, ClbitId, Condition, IfElse, ParameterExpression, QubitId};
 use rustc_hash::FxHashMap;
 
 use crate::ast::{BinOp, BitRef, Expression, GateCall, Program, QubitRef, Statement};
@@ -91,6 +92,8 @@ struct Lowerer {
     next_clbit: u32,
     /// User gate definitions, by exact name.
     gate_defs: FxHashMap<String, GateDefinition>,
+    /// `let` aliases of classical bits, by name.
+    bit_aliases: RefCell<FxHashMap<String, Vec<ClbitId>>>,
 }
 
 #[allow(
@@ -107,6 +110,7 @@ impl Lowerer {
             next_qubit: 0,
             next_clbit: 0,
             gate_defs: FxHashMap::default(),
+            bit_aliases: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -219,17 +223,32 @@ impl Lowerer {
                 Ok(())
             }
 
-            Statement::If { .. } => {
-                // TODO: Implement conditional execution
-                Err(ParseError::Generic(
-                    "If statements not yet supported".into(),
-                ))
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => self.lower_if(circuit, condition, then_body, else_body.as_deref()),
+
+            Statement::Alias { name, value } => {
+                if self.qregs.contains_key(name)
+                    || self.cregs.contains_key(name)
+                    || self.bit_aliases.borrow().contains_key(name)
+                {
+                    return Err(ParseError::DuplicateDeclaration(name.clone()));
+                }
+                let bits = self.resolve_bit_expr(value)?.ok_or_else(|| {
+                    ParseError::Unsupported(format!(
+                        "let {name}: only aliases of classical bit registers are supported"
+                    ))
+                })?;
+                self.bit_aliases.borrow_mut().insert(name.clone(), bits);
+                Ok(())
             }
 
-            Statement::For { .. } => {
-                // TODO: Implement loops
-                Err(ParseError::Generic("For loops not yet supported".into()))
-            }
+            Statement::For { .. } => Err(ParseError::Unsupported(format!(
+                "for loops; {}",
+                super::CONTROL_FLOW_SUBSET
+            ))),
 
             Statement::GateDef { .. } => {
                 // Collected in the first pass. Calls to builtin gates (prx,
@@ -239,11 +258,11 @@ impl Lowerer {
                 Ok(())
             }
 
-            Statement::Assignment { .. } => {
-                // Classical assignment skipped (not yet supported).
-                // TODO: Implement classical variable assignment lowering.
-                Ok(())
-            }
+            // Silently skipping an assignment would change the meaning of
+            // a later `if` that reads the assigned bits.
+            Statement::Assignment { target, .. } => Err(ParseError::Unsupported(format!(
+                "classical assignment to '{target}'"
+            ))),
 
             Statement::Delay { duration, qubits } => {
                 let duration = const_u64(duration)?;
@@ -253,6 +272,190 @@ impl Lowerer {
                 Ok(())
             }
         }
+    }
+
+    /// Lower `if (condition) { then } else { else }` into an `IfElse` block.
+    fn lower_if(
+        &self,
+        circuit: &mut Circuit,
+        condition: &Expression,
+        then_body: &[Statement],
+        else_body: Option<&[Statement]>,
+    ) -> ParseResult<()> {
+        let (condition, negated) = self.lower_condition(condition)?;
+        let lower_body = |stmts: &[Statement]| -> ParseResult<Vec<arvak_ir::Instruction>> {
+            let mut scratch = circuit.empty_like();
+            for stmt in stmts {
+                if let Statement::GateDef { name, .. } = stmt {
+                    return Err(ParseError::Generic(format!(
+                        "gate definition '{name}' inside an if body"
+                    )));
+                }
+                if matches!(
+                    stmt,
+                    Statement::QubitDecl { .. } | Statement::BitDecl { .. }
+                ) {
+                    return Err(ParseError::Unsupported(
+                        "declarations inside an if body".into(),
+                    ));
+                }
+                self.lower_statement(&mut scratch, stmt)?;
+            }
+            // A global phase from `gphase` inside a body applies to one
+            // classically selected branch only and is unobservable; it is
+            // dropped with the scratch circuit.
+            Ok(scratch.to_body())
+        };
+        let mut t = lower_body(then_body)?;
+        let mut f = match else_body {
+            Some(stmts) => lower_body(stmts)?,
+            None => vec![],
+        };
+        if negated {
+            std::mem::swap(&mut t, &mut f);
+        }
+        circuit.append_if_else(IfElse::new(condition, t, f))?;
+        Ok(())
+    }
+
+    /// Lower a condition expression. Returns the condition and whether the
+    /// bodies must be swapped (for `!=` / `!` on a register comparison).
+    fn lower_condition(&self, expr: &Expression) -> ParseResult<(Condition, bool)> {
+        let unsupported = || {
+            ParseError::Unsupported(format!(
+                "condition {}: {}",
+                describe_expr(expr),
+                super::CONTROL_FLOW_SUBSET
+            ))
+        };
+        match expr {
+            Expression::Paren(inner) => self.lower_condition(inner),
+            Expression::Not(inner) => {
+                let (cond, negated) = self.lower_condition(inner)?;
+                Ok(match cond {
+                    Condition::Bit { clbit, value } => (
+                        Condition::Bit {
+                            clbit,
+                            value: !value,
+                        },
+                        negated,
+                    ),
+                    reg @ Condition::Register { .. } => (reg, !negated),
+                })
+            }
+            Expression::BinOp { left, op, right } if matches!(op, BinOp::Eq | BinOp::NotEq) => {
+                let (bits, constant) =
+                    match (self.resolve_bit_expr(left)?, self.resolve_bit_expr(right)?) {
+                        (Some(bits), None) => (bits, right.as_ref()),
+                        (None, Some(bits)) => (bits, left.as_ref()),
+                        _ => return Err(unsupported()),
+                    };
+                let value = condition_constant(constant).ok_or_else(unsupported)?;
+                let neq = *op == BinOp::NotEq;
+                if bits.len() == 1 {
+                    if value > 1 {
+                        return Err(ParseError::Generic(format!(
+                            "condition {}: a single bit cannot equal {value}",
+                            describe_expr(expr)
+                        )));
+                    }
+                    let v = (value == 1) != neq;
+                    return Ok((Condition::bit(bits[0], v), false));
+                }
+                let width = bits.len();
+                let cond = Condition::register(bits, value).map_err(|e| {
+                    ParseError::Generic(format!(
+                        "condition {} ({width} bits): {e}",
+                        describe_expr(expr)
+                    ))
+                })?;
+                Ok((cond, neq))
+            }
+            other => match self.resolve_bit_expr(other)? {
+                Some(bits) if bits.len() == 1 => Ok((Condition::bit(bits[0], true), false)),
+                Some(_) => Err(ParseError::Unsupported(format!(
+                    "condition {}: a multi-bit register must be compared with '==' or '!='",
+                    describe_expr(expr)
+                ))),
+                None => Err(unsupported()),
+            },
+        }
+    }
+
+    /// Resolve an expression naming classical bits (register, alias, bit,
+    /// slice, set index). Returns `None` if `expr` does not name bits.
+    fn resolve_bit_expr(&self, expr: &Expression) -> ParseResult<Option<Vec<ClbitId>>> {
+        let index_of = |e: &Expression, bits: &[ClbitId], name: &str| -> ParseResult<usize> {
+            let Expression::Int(i) = e else {
+                return Err(ParseError::Unsupported(format!(
+                    "non-constant index {} into '{name}'",
+                    describe_expr(e)
+                )));
+            };
+            let i = usize::try_from(*i).map_err(|_| ParseError::IndexOutOfBounds {
+                register: name.to_string(),
+                index: 0,
+                size: bits.len(),
+            })?;
+            if i >= bits.len() {
+                return Err(ParseError::IndexOutOfBounds {
+                    register: name.to_string(),
+                    index: i,
+                    size: bits.len(),
+                });
+            }
+            Ok(i)
+        };
+        Ok(match expr {
+            Expression::Paren(inner) => self.resolve_bit_expr(inner)?,
+            Expression::Identifier(name) => {
+                if let Some(bits) = self.bit_aliases.borrow().get(name) {
+                    Some(bits.clone())
+                } else if let Some(&(start, size)) = self.cregs.get(name) {
+                    Some((start..start + size).map(ClbitId).collect())
+                } else if self.qregs.contains_key(name) {
+                    return Err(ParseError::Unsupported(format!(
+                        "qubit register '{name}' used in a classical condition"
+                    )));
+                } else {
+                    None
+                }
+            }
+            Expression::Index { target, index } => {
+                let Some(bits) = self.resolve_bit_expr(target)? else {
+                    return Ok(None);
+                };
+                let name = describe_expr(target);
+                Some(vec![bits[index_of(index, &bits, &name)?]])
+            }
+            Expression::Slice { target, start, end } => {
+                let Some(bits) = self.resolve_bit_expr(target)? else {
+                    return Ok(None);
+                };
+                let name = describe_expr(target);
+                let a = index_of(start, &bits, &name)?;
+                let b = index_of(end, &bits, &name)?;
+                if b < a {
+                    return Err(ParseError::Unsupported(format!(
+                        "descending slice {name}[{a}:{b}]"
+                    )));
+                }
+                // OpenQASM 3 slices include their end.
+                Some(bits[a..=b].to_vec())
+            }
+            Expression::IndexSet { target, indices } => {
+                let Some(bits) = self.resolve_bit_expr(target)? else {
+                    return Ok(None);
+                };
+                let name = describe_expr(target);
+                let picked = indices
+                    .iter()
+                    .map(|e| index_of(e, &bits, &name).map(|i| bits[i]))
+                    .collect::<ParseResult<Vec<_>>>()?;
+                Some(picked)
+            }
+            _ => None,
+        })
     }
 
     fn lower_gate_call(&self, circuit: &mut Circuit, call: &GateCall) -> ParseResult<()> {
@@ -781,6 +984,81 @@ impl Lowerer {
             }
         }
         Ok(ids)
+    }
+}
+
+/// A constant on the right-hand side of a condition comparison.
+fn condition_constant(expr: &Expression) -> Option<u64> {
+    match expr {
+        Expression::Int(v) => u64::try_from(*v).ok(),
+        Expression::Bool(b) => Some(u64::from(*b)),
+        Expression::Paren(e) => condition_constant(e),
+        _ => None,
+    }
+}
+
+/// Short source-like rendering of an expression for error messages.
+fn describe_expr(expr: &Expression) -> String {
+    match expr {
+        Expression::Int(v) => v.to_string(),
+        Expression::Float(v) => v.to_string(),
+        Expression::Bool(b) => b.to_string(),
+        Expression::Identifier(n) => n.clone(),
+        Expression::Pi => "pi".into(),
+        Expression::Tau => "tau".into(),
+        Expression::Euler => "euler".into(),
+        Expression::Neg(e) => format!("-{}", describe_expr(e)),
+        Expression::Not(e) => format!("!{}", describe_expr(e)),
+        Expression::BinOp { left, op, right } => {
+            let o = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Mod => "%",
+                BinOp::Pow => "**",
+                BinOp::Eq => "==",
+                BinOp::NotEq => "!=",
+                BinOp::Lt => "<",
+                BinOp::LtEq => "<=",
+                BinOp::Gt => ">",
+                BinOp::GtEq => ">=",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+                BinOp::BitAnd => "&",
+                BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
+                BinOp::LShift => "<<",
+                BinOp::RShift => ">>",
+            };
+            format!("{} {o} {}", describe_expr(left), describe_expr(right))
+        }
+        Expression::FnCall { name, args } => format!(
+            "{name}({})",
+            args.iter()
+                .map(describe_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expression::Index { target, index } => {
+            format!("{}[{}]", describe_expr(target), describe_expr(index))
+        }
+        Expression::Slice { target, start, end } => format!(
+            "{}[{}:{}]",
+            describe_expr(target),
+            describe_expr(start),
+            describe_expr(end)
+        ),
+        Expression::IndexSet { target, indices } => format!(
+            "{}[{{{}}}]",
+            describe_expr(target),
+            indices
+                .iter()
+                .map(describe_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expression::Paren(e) => format!("({})", describe_expr(e)),
     }
 }
 

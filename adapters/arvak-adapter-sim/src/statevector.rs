@@ -65,6 +65,11 @@ impl Statevector {
             | InstructionKind::NoiseChannel { .. } => {
                 // These don't modify the statevector in simulation
             }
+            // A block's branch depends on a per-shot classical value; applying
+            // it here would run a body unconditionally.
+            InstructionKind::IfElse(_) => {
+                return Err("IfElse requires trajectory execution".into());
+            }
         }
         Ok(())
     }

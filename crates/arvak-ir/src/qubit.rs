@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Unique identifier for a qubit within a circuit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct QubitId(pub u32);
 
 impl fmt::Display for QubitId {
@@ -26,7 +26,7 @@ impl From<usize> for QubitId {
 }
 
 /// Unique identifier for a classical bit within a circuit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClbitId(pub u32);
 
 impl fmt::Display for ClbitId {

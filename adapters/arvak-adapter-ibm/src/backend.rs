@@ -493,6 +493,10 @@ impl Backend for IbmBackend {
     }
 
     async fn validate(&self, circuit: &Circuit, shots: u32) -> HalResult<ValidationResult> {
+        // Feed-forward (if/else) only on backends advertising dynamic circuits.
+        if let Some(invalid) = arvak_hal::check_dynamic_circuits(circuit, self.capabilities()) {
+            return Ok(invalid);
+        }
         let caps = self.capabilities();
         let mut reasons = Vec::new();
 
@@ -991,6 +995,45 @@ mod tests {
         // Single qubit: max 1 → 1 bit
         let samples = vec!["0x0".into(), "0x1".into()];
         assert_eq!(infer_bit_width(&samples), 1);
+    }
+
+    /// IBM advertises dynamic circuits: feed-forward validates and the
+    /// emitted OpenQASM 3 payload carries the `if` block. (Not executed on
+    /// hardware here: no credentials.)
+    #[tokio::test]
+    async fn test_feed_forward_is_accepted_and_emitted() {
+        let config = BackendConfig::new("ibm").with_token("test-token");
+        let backend = IbmBackend::with_config(config).unwrap();
+        assert!(backend.capabilities().supports_dynamic_circuits());
+        let mut circuit = Circuit::with_size("ff", 2, 2);
+        circuit.h(arvak_ir::QubitId(0)).unwrap();
+        circuit
+            .measure(arvak_ir::QubitId(0), arvak_ir::ClbitId(0))
+            .unwrap();
+        circuit
+            .if_else(
+                arvak_ir::Condition::bit(arvak_ir::ClbitId(0), true),
+                |b| {
+                    b.x(arvak_ir::QubitId(1))?;
+                    Ok(())
+                },
+                |b| {
+                    b.sx(arvak_ir::QubitId(1))?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        circuit
+            .measure(arvak_ir::QubitId(1), arvak_ir::ClbitId(1))
+            .unwrap();
+        let vr = backend.validate(&circuit, 10).await.unwrap();
+        assert!(
+            !matches!(vr, ValidationResult::Invalid { ref reasons } if reasons.iter().any(|r| r.contains("dynamic"))),
+            "{vr:?}"
+        );
+        let qasm = IbmBackend::circuit_to_qasm(&circuit).unwrap();
+        assert!(qasm.contains("if (c[0]) {"), "{qasm}");
+        assert!(qasm.contains("} else {"), "{qasm}");
     }
 
     #[tokio::test]
