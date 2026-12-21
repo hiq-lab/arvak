@@ -209,7 +209,7 @@ impl OrchestrationAnalyzer {
         let mut phase_index = 0usize;
 
         // Walk through operations and segment into phases
-        for (_idx, inst) in circuit_dag.topological_ops() {
+        for inst in crate::ops::leaf_ops(circuit_dag) {
             match &inst.kind {
                 InstructionKind::Gate(_) => {
                     // If we just finished a classical phase, start new quantum phase
@@ -574,5 +574,21 @@ mod tests {
 
         assert!(report.critical_path.total_cost > 0.0);
         assert!(report.critical_path.quantum_phases >= 1);
+    }
+    /// Gates inside an `if` body after a measurement form a new quantum phase.
+    #[test]
+    fn test_hybrid_dag_sees_if_else_bodies() {
+        let qasm = r"
+OPENQASM 3.0;
+qubit[3] q;
+bit[2] c;
+h q[0];
+measure q[0] -> c[0];
+if (c[0]) { ccx q[0], q[1], q[2]; cx q[1], q[2]; cx q[0], q[1]; rz(0.3) q[2]; }
+";
+        let circuit = arvak_qasm3::parse(qasm).unwrap();
+        let report = OrchestrationAnalyzer::analyze(circuit.dag(), 3);
+        assert_eq!(report.summary.classical_phases, 1);
+        assert_eq!(report.summary.quantum_phases, 2);
     }
 }
