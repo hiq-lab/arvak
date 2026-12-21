@@ -85,17 +85,20 @@ fn sabre_pass(
     let mut emitted: Vec<Instruction> = Vec::new();
     let mut swap_count: usize = 0;
 
-    // SABRE only tracks 1q and 2q operations; a wider gate would be
-    // silently dropped from the output. Fail loudly instead — the default
-    // pipeline runs Unroll3q before routing.
-    if let Some(wide) = ops.iter().find(|inst| {
-        matches!(&inst.kind, arvak_ir::InstructionKind::Gate(_)) && inst.qubits.len() >= 3
-    }) {
+    // SABRE routes 2q operations and schedules 1q operations and barriers
+    // around them; anything else wider would be silently dropped from the
+    // output. Fail loudly instead — the default pipeline runs Unroll3q
+    // before routing.
+    if let Some(wide) = ops
+        .iter()
+        .find(|inst| !inst.is_barrier() && inst.qubits.len() >= 3)
+    {
         return Err(CompileError::PassFailed {
             name: "SabreRouting".into(),
             reason: format!(
-                "cannot route {}-qubit gate; run Unroll3q before routing",
-                wide.qubits.len()
+                "cannot route {}-qubit {}; run Unroll3q before routing",
+                wide.qubits.len(),
+                wide.name()
             ),
         });
     }
@@ -109,8 +112,12 @@ fn sabre_pass(
     let mut two_qubit_gates: Vec<TwoQubitGate> = Vec::new();
     let mut gate_index_map: Vec<Option<usize>> = vec![None; num_ops];
 
+    // Barriers are scheduling fences, not routable gates: they never get
+    // SWAPs and are emitted once every earlier op on their qubits is out.
+    let barriers: Vec<usize> = (0..num_ops).filter(|&i| ops[i].is_barrier()).collect();
+
     for (i, inst) in ops.iter().enumerate() {
-        if inst.qubits.len() == 2 {
+        if inst.qubits.len() == 2 && !inst.is_barrier() {
             let tq_idx = two_qubit_gates.len();
             two_qubit_gates.push(TwoQubitGate {
                 q0: inst.qubits[0],
@@ -159,55 +166,52 @@ fn sabre_pass(
     // Track which original ops have been emitted.
     let mut emitted_ops = vec![false; num_ops];
 
-    let is_gate_ready =
-        |tq_idx: usize, qubit_gate_cursor: &FxHashMap<QubitId, usize>, resolved: &[bool]| -> bool {
-            if resolved[tq_idx] {
-                return false;
-            }
-            let gate = &two_qubit_gates[tq_idx];
-            let cursor_q0 = qubit_gate_cursor.get(&gate.q0).copied().unwrap_or(0);
-            let cursor_q1 = qubit_gate_cursor.get(&gate.q1).copied().unwrap_or(0);
-            let list_q0 = &qubit_gate_list[&gate.q0];
-            let list_q1 = &qubit_gate_list[&gate.q1];
-            cursor_q0 < list_q0.len()
-                && list_q0[cursor_q0] == tq_idx
-                && cursor_q1 < list_q1.len()
-                && list_q1[cursor_q1] == tq_idx
-        };
-
-    // Build initial front layer.
-    let mut front_layer: Vec<usize> = Vec::new();
-    for tq_idx in 0..two_qubit_gates.len() {
-        if is_gate_ready(tq_idx, &qubit_gate_cursor, &resolved) {
-            front_layer.push(tq_idx);
+    // A gate is ready when it is next on both of its qubits and no
+    // unemitted barrier on those qubits precedes it.
+    let is_gate_ready = |tq_idx: usize,
+                         qubit_gate_cursor: &FxHashMap<QubitId, usize>,
+                         resolved: &[bool],
+                         emitted_ops: &[bool]|
+     -> bool {
+        if resolved[tq_idx] {
+            return false;
         }
-    }
+        let gate = &two_qubit_gates[tq_idx];
+        let cursor_q0 = qubit_gate_cursor.get(&gate.q0).copied().unwrap_or(0);
+        let cursor_q1 = qubit_gate_cursor.get(&gate.q1).copied().unwrap_or(0);
+        let list_q0 = &qubit_gate_list[&gate.q0];
+        let list_q1 = &qubit_gate_list[&gate.q1];
+        let fenced = barriers.iter().take_while(|&&b| b < gate.index).any(|&b| {
+            !emitted_ops[b]
+                && (ops[b].qubits.contains(&gate.q0) || ops[b].qubits.contains(&gate.q1))
+        });
+        !fenced
+            && cursor_q0 < list_q0.len()
+            && list_q0[cursor_q0] == tq_idx
+            && cursor_q1 < list_q1.len()
+            && list_q1[cursor_q1] == tq_idx
+    };
 
-    // Helper: emit all single-qubit (and non-gate) ops that are "ready".
+    // Helper: emit all single-qubit ops, barriers and other non-routed ops
+    // that are "ready".
     //
-    // A single-qubit op at position `i` is ready when no unresolved
-    // two-qubit gate on the same qubit appears earlier in the ops list.
-    // This avoids the cursor-based approach which can miss 1q gates that
-    // appear after a 2q gate on an *independent* qubit in topological order.
+    // An op at position `i` is ready when no unemitted op on any of its
+    // qubits appears earlier in the ops list. This avoids the cursor-based
+    // approach which can miss 1q gates that appear after a 2q gate on an
+    // *independent* qubit in topological order.
     let emit_ready_1q_ops = |emitted: &mut Vec<Instruction>,
                              emitted_ops: &mut [bool],
                              layout: &Layout|
      -> CompileResult<()> {
         for i in 0..num_ops {
-            if emitted_ops[i] {
+            if emitted_ops[i] || gate_index_map[i].is_some() {
                 continue;
             }
             let inst = &ops[i];
-            if inst.qubits.len() >= 2 {
-                continue;
-            }
-            // Check: is there an unresolved 2q gate on the same qubit
-            // that appears before this op in the original ordering?
-            let blocked = inst.qubits.iter().any(|q| {
-                (0..i).any(|j| {
-                    !emitted_ops[j] && ops[j].qubits.len() >= 2 && ops[j].qubits.contains(q)
-                })
-            });
+            let blocked = inst
+                .qubits
+                .iter()
+                .any(|q| (0..i).any(|j| !emitted_ops[j] && ops[j].qubits.contains(q)));
             if blocked {
                 continue;
             }
@@ -225,6 +229,19 @@ fn sabre_pass(
         }
         Ok(())
     };
+
+    // Emit leading 1q ops and barriers first, so that a barrier at the
+    // start of the circuit does not keep the gates behind it out of the
+    // initial front layer.
+    emit_ready_1q_ops(&mut emitted, &mut emitted_ops, &layout)?;
+
+    // Build initial front layer.
+    let mut front_layer: Vec<usize> = Vec::new();
+    for tq_idx in 0..two_qubit_gates.len() {
+        if is_gate_ready(tq_idx, &qubit_gate_cursor, &resolved, &emitted_ops) {
+            front_layer.push(tq_idx);
+        }
+    }
 
     // Oscillation / termination protection.
     //
@@ -300,7 +317,7 @@ fn sabre_pass(
                 for tq_idx in 0..two_qubit_gates.len() {
                     if !resolved[tq_idx]
                         && !front_layer.contains(&tq_idx)
-                        && is_gate_ready(tq_idx, &qubit_gate_cursor, &resolved)
+                        && is_gate_ready(tq_idx, &qubit_gate_cursor, &resolved, &emitted_ops)
                     {
                         front_layer.push(tq_idx);
                     }
@@ -467,6 +484,15 @@ fn sabre_pass(
 
     // Emit any remaining ops (1q gates after the last 2q gate on their qubit).
     emit_ready_1q_ops(&mut emitted, &mut emitted_ops, &layout)?;
+
+    // Never return a circuit with ops silently missing.
+    let unscheduled = emitted_ops.iter().filter(|&&done| !done).count();
+    if unscheduled > 0 {
+        return Err(CompileError::PassFailed {
+            name: "SabreRouting".into(),
+            reason: format!("{unscheduled} operation(s) could not be scheduled"),
+        });
+    }
 
     Ok((emitted, layout, swap_count))
 }
