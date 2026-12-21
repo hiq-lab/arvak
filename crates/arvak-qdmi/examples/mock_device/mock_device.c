@@ -162,13 +162,35 @@ static const int32_t SUPPORTED_FORMATS[] = {
     QDMI_PROGRAM_FORMAT_QASM3,
 };
 
-/* Duration scale factor: 1e-9 (raw values in nanoseconds) */
+#ifdef MOCK_QDMI_V14
+/* Spec-style reporting: raw values are nanoseconds, scale factor 1.0 and
+ * DURATIONUNIT "ns" (physical = raw * scale, in DURATIONUNIT). This is how
+ * MQT DDSIM and other real devices report durations. */
+static const double DURATION_SCALE_FACTOR = 1.0;
+#define MOCK_DURATION_UNIT "ns"
+#else
+/* Legacy mock: no DURATIONUNIT, scale factor 1e-9 maps raw ns to seconds. */
 static const double DURATION_SCALE_FACTOR = 1e-9;
+#endif
 
-/* Device initialization reference count (supports concurrent test loads).
- * Must be atomic because parallel test threads call initialize/finalize
- * on the same shared library concurrently. */
-static atomic_int device_init_refcount = 0;
+/* Device lifecycle state. The QDMI spec guarantees a device that
+ * QDMI_device_initialize is called exactly once before any other call and
+ * QDMI_device_finalize exactly once at the end, with no calls afterwards.
+ * The mock enforces this strictly (a second initialize or a finalize without
+ * initialize is FATAL, and is counted as a violation) so tests catch a loader
+ * that initializes per handle or finalizes while other handles are live.
+ * Atomic because test threads load the shared image concurrently. */
+static atomic_int device_initialized = 0;
+static atomic_int lifecycle_violations = 0;
+static atomic_int initialize_calls = 0;
+
+/* Test hooks (not part of QDMI). */
+int MOCK_test_lifecycle_violations(void) {
+    return atomic_load(&lifecycle_violations);
+}
+int MOCK_test_initialize_calls(void) {
+    return atomic_load(&initialize_calls);
+}
 
 /* -----------------------------------------------------------------------
  * Session struct
@@ -244,13 +266,21 @@ static int write_property(
  * ======================================================================= */
 
 int MOCK_QDMI_device_initialize(void) {
-    atomic_fetch_add(&device_init_refcount, 1);
+    int expected = 0;
+    atomic_fetch_add(&initialize_calls, 1);
+    if (!atomic_compare_exchange_strong(&device_initialized, &expected, 1)) {
+        atomic_fetch_add(&lifecycle_violations, 1);
+        return QDMI_ERROR_FATAL;
+    }
     return QDMI_SUCCESS;
 }
 
 int MOCK_QDMI_device_finalize(void) {
-    int prev = atomic_fetch_sub(&device_init_refcount, 1);
-    if (prev <= 0) atomic_fetch_add(&device_init_refcount, 1); /* floor at 0 */
+    int expected = 1;
+    if (!atomic_compare_exchange_strong(&device_initialized, &expected, 0)) {
+        atomic_fetch_add(&lifecycle_violations, 1);
+        return QDMI_ERROR_FATAL;
+    }
     return QDMI_SUCCESS;
 }
 
@@ -260,7 +290,7 @@ int MOCK_QDMI_device_finalize(void) {
 
 int MOCK_QDMI_device_session_alloc(void **session_out) {
     if (!session_out) return QDMI_ERROR_INVALIDARGUMENT;
-    if (atomic_load(&device_init_refcount) <= 0) return QDMI_ERROR_BADSTATE;
+    if (atomic_load(&device_initialized) == 0) return QDMI_ERROR_BADSTATE;
 
     MockSession *s = (MockSession*)calloc(1, sizeof(MockSession));
     if (!s) return QDMI_ERROR_OUTOFMEM;
@@ -318,6 +348,11 @@ int MOCK_QDMI_device_session_query_device_property(
     size_t *size_ret
 ) {
     if (!session) return QDMI_ERROR_INVALIDARGUMENT;
+    if (atomic_load(&device_initialized) == 0) {
+        /* Called after finalize: a lifecycle violation by the driver. */
+        atomic_fetch_add(&lifecycle_violations, 1);
+        return QDMI_ERROR_BADSTATE;
+    }
     MockSession *s = (MockSession*)session;
     if (!s->active) return QDMI_ERROR_BADSTATE;
 
@@ -355,6 +390,12 @@ int MOCK_QDMI_device_session_query_device_property(
             OPERATIONS, sizeof(OPERATIONS), size, value, size_ret
         );
     }
+#ifdef MOCK_DURATION_UNIT
+    case QDMI_DEVICE_PROPERTY_DURATIONUNIT: {
+        const char *unit = MOCK_DURATION_UNIT;
+        return write_property(unit, strlen(unit) + 1, size, value, size_ret);
+    }
+#endif
     case QDMI_DEVICE_PROPERTY_DURATIONSCALEFACTOR: {
         return write_property(
             &DURATION_SCALE_FACTOR, sizeof(double), size, value, size_ret
@@ -452,6 +493,10 @@ int MOCK_QDMI_device_session_query_operation_property(
 
 int MOCK_QDMI_device_session_create_device_job(void *session, void **job_out) {
     if (!session || !job_out) return QDMI_ERROR_INVALIDARGUMENT;
+    if (atomic_load(&device_initialized) == 0) {
+        atomic_fetch_add(&lifecycle_violations, 1);
+        return QDMI_ERROR_BADSTATE;
+    }
 
     MockJob *j = (MockJob*)calloc(1, sizeof(MockJob));
     if (!j) return QDMI_ERROR_OUTOFMEM;
@@ -561,8 +606,9 @@ int MOCK_QDMI_device_job_get_results(
 
     switch (result_type) {
     case QDMI_JOB_RESULT_HISTKEYS: {
-        const char *keys = "00000\011111\0";
-        size_t keys_len = 12;
+        /* QDMI: comma-separated keys, NUL-terminated string. */
+        const char *keys = "00000,11111";
+        size_t keys_len = strlen(keys) + 1;
         return write_property(keys, keys_len, size, value, size_ret);
     }
     case QDMI_JOB_RESULT_HISTVALUES: {
@@ -586,8 +632,9 @@ int MOCK_QDMI_device_job_get_results(
     switch (result_type) {
     case QDMI_JOB_RESULT_HISTKEYS: {
         /* Mock: return "00000" and "11111" as null-separated keys */
-        const char *keys = "00000\011111\0";
-        size_t keys_len = 12; /* two 6-byte null-terminated strings */
+        /* QDMI: comma-separated keys, NUL-terminated string. */
+        const char *keys = "00000,11111";
+        size_t keys_len = strlen(keys) + 1; /* two 6-byte null-terminated strings */
         return write_property(keys, keys_len, size, value, size_ret);
     }
     case QDMI_JOB_RESULT_HISTVALUES: {

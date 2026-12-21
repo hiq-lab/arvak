@@ -119,41 +119,46 @@ impl<'dev> DeviceSession<'dev> {
 
     /// Query a device-level property. Returns the raw byte buffer.
     ///
-    // SAFETY: Trusts QDMI library to return consistent sizes between queries.
-    // The two-phase (size probe, then data read) pattern has no overflow protection
-    // if the library returns a larger size on the second call than the first.
+    /// Uses the two-phase pattern (size probe, then read). The device writes
+    /// at most the probed size into our buffer; see `two_phase_read` for how
+    /// a size change between the two calls is handled.
     pub fn raw_query_device_property(&self, prop: ffi::QdmiDeviceProperty) -> Result<Vec<u8>> {
-        // Phase 1: size probe
-        let mut size: usize = 0;
+        // SAFETY: two-phase contract of `QDMI_device_session_query_device_property`.
+        two_phase_read(|size, value, size_ret| unsafe {
+            (self.device.fn_query_device_property)(self.handle, prop, size, value, size_ret)
+        })
+    }
+
+    /// Single-call device property query into a caller-provided buffer.
+    ///
+    /// Returns the size the device reports for the value (`size_ret`). Per
+    /// the QDMI spec a buffer smaller than the value yields
+    /// [`QdmiError::InvalidArgument`]; an empty `buf` turns the call into a
+    /// pure size probe (`value = NULL`). Mostly useful for testing a device's
+    /// buffer negotiation; prefer [`DeviceSession::raw_query_device_property`].
+    pub fn query_device_property_into(
+        &self,
+        prop: ffi::QdmiDeviceProperty,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let value = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast::<c_void>()
+        };
+        let mut size_ret: usize = 0;
+        // SAFETY: `value` is null or points to `buf.len()` writable bytes.
         let ret = unsafe {
             (self.device.fn_query_device_property)(
                 self.handle,
                 prop,
-                0,
-                std::ptr::null_mut(),
-                &raw mut size,
+                buf.len(),
+                value,
+                &raw mut size_ret,
             )
         };
         check_qdmi_result(ret)?;
-
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Phase 2: data read
-        let mut buf = vec![0u8; size];
-        let ret = unsafe {
-            (self.device.fn_query_device_property)(
-                self.handle,
-                prop,
-                size,
-                buf.as_mut_ptr().cast::<c_void>(),
-                std::ptr::null_mut(),
-            )
-        };
-        check_qdmi_result(ret)?;
-
-        Ok(buf)
+        Ok(size_ret)
     }
 
     /// Query a site-level property for a specific site. Returns raw bytes.
@@ -163,39 +168,10 @@ impl<'dev> DeviceSession<'dev> {
         site: ffi::QdmiSite,
         prop: ffi::QdmiSiteProperty,
     ) -> Result<Vec<u8>> {
-        // Phase 1
-        let mut size: usize = 0;
-        let ret = unsafe {
-            (self.device.fn_query_site_property)(
-                self.handle,
-                site,
-                prop,
-                0,
-                std::ptr::null_mut(),
-                &raw mut size,
-            )
-        };
-        check_qdmi_result(ret)?;
-
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Phase 2
-        let mut buf = vec![0u8; size];
-        let ret = unsafe {
-            (self.device.fn_query_site_property)(
-                self.handle,
-                site,
-                prop,
-                size,
-                buf.as_mut_ptr().cast::<c_void>(),
-                std::ptr::null_mut(),
-            )
-        };
-        check_qdmi_result(ret)?;
-
-        Ok(buf)
+        // SAFETY: two-phase contract of `QDMI_device_session_query_site_property`.
+        two_phase_read(|size, value, size_ret| unsafe {
+            (self.device.fn_query_site_property)(self.handle, site, prop, size, value, size_ret)
+        })
     }
 
     /// Query an operation-level property. Returns raw bytes.
@@ -222,31 +198,9 @@ impl<'dev> DeviceSession<'dev> {
             params.as_ptr()
         };
 
-        // Phase 1
-        let mut size: usize = 0;
-        let ret = unsafe {
-            (self.device.fn_query_operation_property)(
-                self.handle,
-                operation,
-                sites.len(),
-                sites_ptr,
-                params.len(),
-                params_ptr,
-                prop,
-                0,
-                std::ptr::null_mut(),
-                &raw mut size,
-            )
-        };
-        check_qdmi_result(ret)?;
-
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Phase 2
-        let mut buf = vec![0u8; size];
-        let ret = unsafe {
+        // SAFETY: `sites_ptr`/`params_ptr` point to `sites.len()`/`params.len()`
+        // live elements (or are null for empty slices); two-phase contract.
+        two_phase_read(|size, value, size_ret| unsafe {
             (self.device.fn_query_operation_property)(
                 self.handle,
                 operation,
@@ -256,13 +210,10 @@ impl<'dev> DeviceSession<'dev> {
                 params_ptr,
                 prop,
                 size,
-                buf.as_mut_ptr().cast::<c_void>(),
-                std::ptr::null_mut(),
+                value,
+                size_ret,
             )
-        };
-        check_qdmi_result(ret)?;
-
-        Ok(buf)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -622,18 +573,54 @@ impl DeviceJob<'_, '_> {
         Ok(status)
     }
 
-    /// Wait for the job to complete (blocking).
+    /// Wait for the job to reach a terminal state (blocking).
     ///
-    /// `timeout_ms` is in milliseconds. Pass 0 for infinite wait.
-    pub fn wait(&self, timeout_ms: usize) -> Result<()> {
+    /// `timeout_secs` is in **seconds**, as specified by
+    /// `QDMI_device_job_wait` in every QDMI version (1.2 – 1.4). Pass 0 to
+    /// wait indefinitely. Returns [`QdmiError::Timeout`] if the job did not
+    /// finish in time.
+    pub fn wait(&self, timeout_secs: usize) -> Result<()> {
         let wait_fn = self
             .session
             .device
             .fn_job_wait
             .ok_or(QdmiError::NotSupported)?;
 
-        let ret = unsafe { wait_fn(self.handle, timeout_ms) };
+        let ret = unsafe { wait_fn(self.handle, timeout_secs) };
         check_qdmi_result(ret)
+    }
+
+    /// Like [`DeviceJob::wait`] with a [`Duration`](std::time::Duration),
+    /// rounded **up** to whole seconds so a non-zero timeout never becomes
+    /// "wait forever".
+    pub fn wait_for(&self, timeout: std::time::Duration) -> Result<()> {
+        let secs = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
+        self.wait(usize::try_from(secs).unwrap_or(usize::MAX))
+    }
+
+    /// Histogram of the first program's measurement results, as
+    /// `(bitstring, count)` pairs in device order.
+    ///
+    /// Reads `QDMI_JOB_RESULT_HISTKEYS` (a comma-separated, NUL-terminated
+    /// string per the QDMI spec) and `QDMI_JOB_RESULT_HISTVALUES` (`size_t`
+    /// list). Keys in the NUL-separated layout written by Arvak's own device
+    /// library before 3.0 are accepted too.
+    pub fn histogram(&self) -> Result<Vec<(String, usize)>> {
+        self.program_histogram(0)
+    }
+
+    /// Histogram of the program at `program_index`; see [`DeviceJob::histogram`].
+    pub fn program_histogram(&self, program_index: usize) -> Result<Vec<(String, usize)>> {
+        let keys = self.get_program_results(program_index, ffi::QDMI_JOB_RESULT_HISTKEYS)?;
+        let values = self.get_program_results(program_index, ffi::QDMI_JOB_RESULT_HISTVALUES)?;
+        parse_histogram(&keys, &values)
+    }
+
+    /// Per-shot results of the program at `program_index`
+    /// (`QDMI_JOB_RESULT_SHOTS`, a comma-separated string).
+    pub fn program_shots(&self, program_index: usize) -> Result<Vec<String>> {
+        let buf = self.get_program_results(program_index, ffi::QDMI_JOB_RESULT_SHOTS)?;
+        split_result_keys(&buf)
     }
 
     /// Cancel the job.
@@ -761,22 +748,92 @@ impl Drop for DeviceJob<'_, '_> {
 // Helper
 // ---------------------------------------------------------------------------
 
+/// Upper bound for a single QDMI query result (1 GiB). A device reporting a
+/// larger size is treated as broken instead of letting it drive an allocation.
+pub(crate) const MAX_QUERY_SIZE: usize = 1 << 30;
+
 /// Run the QDMI two-phase buffer query: size probe, then data read.
-fn two_phase_read(call: impl Fn(usize, *mut c_void, *mut usize) -> i32) -> Result<Vec<u8>> {
+///
+/// The read passes `size_ret` too and truncates the buffer to the size the
+/// device actually wrote, so a value that shrank between the two calls (e.g.
+/// a queue length or a job-dependent string) does not leave stale zero bytes.
+/// A value that grew makes the device return `INVALIDARGUMENT` (buffer too
+/// small); the read is then retried once with the new size.
+pub(crate) fn two_phase_read(
+    call: impl Fn(usize, *mut c_void, *mut usize) -> i32,
+) -> Result<Vec<u8>> {
     let mut size: usize = 0;
     check_qdmi_result(call(0, std::ptr::null_mut(), &raw mut size))?;
 
-    if size == 0 {
+    for attempt in 0..2 {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        if size > MAX_QUERY_SIZE {
+            return Err(QdmiError::ParseError(format!(
+                "device reported an implausible result size of {size} bytes"
+            )));
+        }
+
+        let mut buf = vec![0u8; size];
+        let mut written: usize = size;
+        let ret = call(size, buf.as_mut_ptr().cast::<c_void>(), &raw mut written);
+        if ret == ffi::QDMI_ERROR_INVALIDARGUMENT && attempt == 0 && written > size {
+            // The value grew between probe and read; retry with the new size.
+            size = written;
+            continue;
+        }
+        check_qdmi_result(ret)?;
+        // Never trust `written` beyond the buffer we handed out.
+        buf.truncate(written.min(size));
+        return Ok(buf);
+    }
+    Err(QdmiError::ParseError(
+        "result size kept changing between size probe and read".into(),
+    ))
+}
+
+/// Split a QDMI string result (`SHOTS`, `HISTKEYS`, sparse keys) into its
+/// entries.
+///
+/// The QDMI spec defines these as one comma-separated, NUL-terminated string.
+/// The NUL-separated, double-NUL-terminated layout produced by Arvak's device
+/// library before 3.0 is accepted as well.
+pub(crate) fn split_result_keys(buf: &[u8]) -> Result<Vec<String>> {
+    // Drop trailing NULs, then decide the separator.
+    let end = buf.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let body = &buf[..end];
+    if body.is_empty() {
         return Ok(Vec::new());
     }
+    let text = std::str::from_utf8(body)
+        .map_err(|e| QdmiError::ParseError(format!("result keys are not UTF-8: {e}")))?;
+    let sep = if text.contains('\0') { '\0' } else { ',' };
+    Ok(text.split(sep).map(str::to_string).collect())
+}
 
-    let mut buf = vec![0u8; size];
-    check_qdmi_result(call(
-        size,
-        buf.as_mut_ptr().cast::<c_void>(),
-        std::ptr::null_mut(),
-    ))?;
-    Ok(buf)
+/// Pair histogram keys with their `size_t` counts.
+pub(crate) fn parse_histogram(keys: &[u8], values: &[u8]) -> Result<Vec<(String, usize)>> {
+    let keys = split_result_keys(keys)?;
+    let width = std::mem::size_of::<usize>();
+    if values.len() % width != 0 {
+        return Err(QdmiError::ParseError(format!(
+            "histogram values buffer of {} bytes is not a multiple of size_t",
+            values.len()
+        )));
+    }
+    let counts: Vec<usize> = values
+        .chunks_exact(width)
+        .map(|c| usize::from_ne_bytes(c.try_into().expect("chunk has size_t width")))
+        .collect();
+    if keys.len() != counts.len() {
+        return Err(QdmiError::ParseError(format!(
+            "histogram has {} keys but {} values",
+            keys.len(),
+            counts.len()
+        )));
+    }
+    Ok(keys.into_iter().zip(counts).collect())
 }
 
 fn check_qdmi_result(code: i32) -> Result<()> {
@@ -784,5 +841,146 @@ fn check_qdmi_result(code: i32) -> Result<()> {
         Ok(())
     } else {
         Err(QdmiError::from_code(code))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// Simulates a device value that is `sizes[k]` bytes long at the k-th
+    /// call (last entry repeats), filled with `0xAB`, following the QDMI
+    /// two-phase contract (size_ret always written; too-small buffer →
+    /// INVALIDARGUMENT).
+    fn device_value(sizes: Vec<usize>) -> impl Fn(usize, *mut c_void, *mut usize) -> i32 {
+        let call = Cell::new(0usize);
+        move |size, value, size_ret| {
+            let k = call.get();
+            call.set(k + 1);
+            let len = sizes[k.min(sizes.len() - 1)];
+            if !size_ret.is_null() {
+                unsafe { *size_ret = len };
+            }
+            if value.is_null() {
+                return ffi::QDMI_SUCCESS;
+            }
+            if size < len {
+                return ffi::QDMI_ERROR_INVALIDARGUMENT;
+            }
+            unsafe { std::ptr::write_bytes(value.cast::<u8>(), 0xAB, len) };
+            ffi::QDMI_SUCCESS
+        }
+    }
+
+    #[test]
+    fn two_phase_read_stable_size() {
+        let buf = two_phase_read(device_value(vec![7])).unwrap();
+        assert_eq!(buf, vec![0xAB; 7]);
+    }
+
+    #[test]
+    fn two_phase_read_truncates_when_value_shrinks() {
+        let buf = two_phase_read(device_value(vec![8, 3])).unwrap();
+        assert_eq!(buf, vec![0xAB; 3]);
+    }
+
+    #[test]
+    fn two_phase_read_retries_once_when_value_grows() {
+        let buf = two_phase_read(device_value(vec![4, 9, 9])).unwrap();
+        assert_eq!(buf, vec![0xAB; 9]);
+    }
+
+    #[test]
+    fn two_phase_read_gives_up_when_value_keeps_growing() {
+        let err = two_phase_read(device_value(vec![4, 9, 16, 32])).unwrap_err();
+        assert!(matches!(err, QdmiError::InvalidArgument), "{err:?}");
+    }
+
+    #[test]
+    fn two_phase_read_rejects_implausible_size() {
+        let err = two_phase_read(device_value(vec![MAX_QUERY_SIZE + 1])).unwrap_err();
+        assert!(matches!(err, QdmiError::ParseError(_)), "{err:?}");
+    }
+
+    #[test]
+    fn two_phase_read_empty_value() {
+        assert!(two_phase_read(device_value(vec![0])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_phase_read_never_trusts_size_ret_beyond_buffer() {
+        // A broken device that claims to have written more than the buffer.
+        let call = Cell::new(0);
+        let buf = two_phase_read(|size, value, size_ret: *mut usize| {
+            call.set(call.get() + 1);
+            unsafe { *size_ret = if value.is_null() { 4 } else { size + 100 } };
+            if !value.is_null() {
+                unsafe { std::ptr::write_bytes(value.cast::<u8>(), 1, size) };
+            }
+            ffi::QDMI_SUCCESS
+        })
+        .unwrap();
+        assert_eq!(buf, vec![1; 4]);
+    }
+
+    #[test]
+    fn two_phase_read_propagates_probe_error() {
+        let err = two_phase_read(|_, _, _| ffi::QDMI_ERROR_NOTSUPPORTED).unwrap_err();
+        assert!(matches!(err, QdmiError::NotSupported));
+    }
+
+    #[test]
+    fn split_keys_comma_separated_spec_format() {
+        assert_eq!(
+            split_result_keys(b"00,11\0").unwrap(),
+            vec!["00".to_string(), "11".to_string()]
+        );
+        // Without trailing NUL as well.
+        assert_eq!(
+            split_result_keys(b"0101").unwrap(),
+            vec!["0101".to_string()]
+        );
+    }
+
+    #[test]
+    fn split_keys_legacy_nul_separated() {
+        assert_eq!(
+            split_result_keys(b"00\x0011\0\0").unwrap(),
+            vec!["00".to_string(), "11".to_string()]
+        );
+    }
+
+    #[test]
+    fn split_keys_empty_and_invalid_utf8() {
+        assert!(split_result_keys(b"").unwrap().is_empty());
+        assert!(split_result_keys(b"\0\0").unwrap().is_empty());
+        assert!(matches!(
+            split_result_keys(&[0xff, 0xfe, 0]),
+            Err(QdmiError::ParseError(_))
+        ));
+    }
+
+    fn sizes(v: &[usize]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_ne_bytes()).collect()
+    }
+
+    #[test]
+    fn parse_histogram_pairs_keys_and_values() {
+        let h = parse_histogram(b"00,11\0", &sizes(&[3, 5])).unwrap();
+        assert_eq!(h, vec![("00".into(), 3), ("11".into(), 5)]);
+    }
+
+    #[test]
+    fn parse_histogram_rejects_mismatch_and_bad_width() {
+        assert!(matches!(
+            parse_histogram(b"00,11\0", &sizes(&[3])),
+            Err(QdmiError::ParseError(_))
+        ));
+        assert!(matches!(
+            parse_histogram(b"00\0", &[1, 2, 3]),
+            Err(QdmiError::ParseError(_))
+        ));
     }
 }

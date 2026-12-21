@@ -152,6 +152,40 @@ pub const QDMI_DEVICE_SESSION_PARAMETER_AUTHFILE: QdmiDeviceSessionParameter = 2
 pub const QDMI_DEVICE_SESSION_PARAMETER_AUTHURL: QdmiDeviceSessionParameter = 3;
 pub const QDMI_DEVICE_SESSION_PARAMETER_USERNAME: QdmiDeviceSessionParameter = 4;
 pub const QDMI_DEVICE_SESSION_PARAMETER_PASSWORD: QdmiDeviceSessionParameter = 5;
+/// `QDMI_Child_Device` handle selecting a child device (QDMI ≥ 1.3).
+pub const QDMI_DEVICE_SESSION_PARAMETER_CHILDDEVICE: QdmiDeviceSessionParameter = 6;
+
+// ===========================================================================
+// Enum bounds (QDMI 1.4 `*_MAX` members) and custom slots
+//
+// Every QDMI enum ends with a `*_MAX` member and five `*_CUSTOM1..5` slots.
+// Per `QDMI_IS_INVALID_ENUM_VALUE`, a value is *invalid* (→
+// `QDMI_ERROR_INVALIDARGUMENT`) if it is negative, ≥ `*_MAX` and not a custom
+// slot; reserved values below `*_MAX` are valid and reported as
+// `QDMI_ERROR_NOTSUPPORTED`.
+// ===========================================================================
+
+pub const QDMI_DEVICE_SESSION_PARAMETER_MAX: c_int = 7;
+pub const QDMI_DEVICE_JOB_PARAMETER_MAX: c_int = 3;
+/// QDMI 1.4 value; 1.3 headers end at 4 (`QUEUEPOSITION`/`PROGRAMSNUM` are new).
+pub const QDMI_DEVICE_JOB_PROPERTY_MAX: c_int = 6;
+/// QDMI 1.4 value; 1.3 headers end at 17 (`QUEUELENGTH`/`ID` are new).
+pub const QDMI_DEVICE_PROPERTY_MAX: c_int = 19;
+pub const QDMI_SITE_PROPERTY_MAX: c_int = 13;
+pub const QDMI_OPERATION_PROPERTY_MAX: c_int = 11;
+pub const QDMI_PROGRAM_FORMAT_MAX: c_int = 10;
+pub const QDMI_JOB_RESULT_MAX: c_int = 9;
+/// First of the five custom enum slots (`*_CUSTOM1` … `*_CUSTOM5`).
+pub const QDMI_CUSTOM1: c_int = 999_999_995;
+/// Last of the five custom enum slots.
+pub const QDMI_CUSTOM5: c_int = 999_999_999;
+
+/// Rust equivalent of `QDMI_IS_INVALID_ENUM_VALUE(value, PREFIX)` for an enum
+/// whose `*_MAX` member is `max`. Negative values are invalid as well.
+#[inline]
+pub fn is_invalid_enum_value(value: c_int, max: c_int) -> bool {
+    value < 0 || (value >= max && !(QDMI_CUSTOM1..=QDMI_CUSTOM5).contains(&value))
+}
 
 // ===========================================================================
 // Device job parameters (QDMI_DEVICE_JOB_PARAMETER_T)

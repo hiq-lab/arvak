@@ -25,7 +25,9 @@
 //! key on `QDMI_device_job_set_programs`, which every 1.4 device must export
 //! and no 1.2/1.3 device has. See [`QdmiAbi`].
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use libloading::{Library, Symbol};
 
@@ -53,6 +55,49 @@ impl std::fmt::Display for QdmiAbi {
             Self::V1_4 => f.write_str("QDMI 1.4"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide device initialization registry
+// ---------------------------------------------------------------------------
+
+/// Identity of an initialized device: the canonical library path plus the
+/// symbol prefix (one library may in principle export several prefixed
+/// devices).
+type DeviceKey = (PathBuf, String);
+
+/// Number of live [`QdmiDevice`] handles per device.
+///
+/// The QDMI spec guarantees each device that `QDMI_device_initialize` is
+/// called *exactly once* before any other call, and `QDMI_device_finalize`
+/// exactly once at the end with no calls afterwards. `dlopen` returns the same
+/// image for repeated loads of one library, so two `QdmiDevice` handles share
+/// all device state: initializing per handle (and finalizing when the first
+/// handle drops) would tear the device down under the second handle. The
+/// registry therefore initializes on the first load and finalizes when the
+/// last handle is dropped. The mutex is held across the init/finalize calls so
+/// a concurrent load can never observe a half-finalized device.
+static INIT_REGISTRY: Mutex<Option<HashMap<DeviceKey, usize>>> = Mutex::new(None);
+
+fn lock_registry() -> MutexGuard<'static, Option<HashMap<DeviceKey, usize>>> {
+    // A panic while holding the lock cannot leave the map inconsistent (all
+    // updates are single inserts/removes), so recover from poisoning.
+    INIT_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Number of live `QdmiDevice` handles for `(path, prefix)`; for tests and
+/// diagnostics.
+#[doc(hidden)]
+pub fn live_handle_count(path: &Path, prefix: &str) -> usize {
+    let key = (canonical_path(path), prefix.to_string());
+    lock_registry()
+        .as_ref()
+        .and_then(|m| m.get(&key).copied())
+        .unwrap_or(0)
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `get_results` resolved with the signature matching the device's ABI.
@@ -83,8 +128,11 @@ pub struct QdmiDevice {
     /// Device-interface ABI detected at load time.
     abi: QdmiAbi,
 
+    /// Key into [`INIT_REGISTRY`].
+    registry_key: DeviceKey,
+
     // -- Device lifecycle ----------------------------------------------------
-    #[allow(dead_code)]
+    #[allow(dead_code)] // called once at load via the init registry
     pub(crate) fn_device_initialize: ffi::FnDeviceInitialize,
     pub(crate) fn_device_finalize: ffi::FnDeviceFinalize,
 
@@ -291,22 +339,37 @@ impl QdmiDevice {
             tracing::warn!("device '{prefix}' does not export job submission functions");
         }
 
-        // -- Call device_initialize immediately after loading -------------------
+        // -- Initialize the device once per process (see INIT_REGISTRY) --------
 
-        let ret = unsafe { fn_device_initialize() };
-        if !ffi::is_success(ret) {
-            return Err(QdmiError::SessionError(format!(
-                "device_initialize failed for '{prefix}' (code {ret})"
-            )));
+        let registry_key = (canonical_path(path), prefix.to_string());
+        {
+            let mut registry = lock_registry();
+            let map = registry.get_or_insert_with(HashMap::new);
+            let live = map.get(&registry_key).copied().unwrap_or(0);
+            if live == 0 {
+                // SAFETY: resolved from the library with the QDMI signature.
+                let ret = unsafe { fn_device_initialize() };
+                if !ffi::is_success(ret) {
+                    return Err(QdmiError::SessionError(format!(
+                        "device_initialize failed for '{prefix}' (code {ret})"
+                    )));
+                }
+                tracing::debug!("device '{prefix}' initialized successfully");
+            } else {
+                tracing::debug!(
+                    "device '{prefix}' already initialized ({live} live handle(s)); \
+                     reusing"
+                );
+            }
+            map.insert(registry_key.clone(), live + 1);
         }
-
-        tracing::debug!("device '{prefix}' initialized successfully");
 
         Ok(Self {
             _library: library,
             prefix: prefix.to_string(),
             library_path: path_str,
             abi,
+            registry_key,
             fn_device_initialize,
             fn_device_finalize,
             fn_session_alloc,
@@ -355,6 +418,30 @@ impl QdmiDevice {
 
 impl Drop for QdmiDevice {
     fn drop(&mut self) {
+        let mut registry = lock_registry();
+        let Some(map) = registry.as_mut() else {
+            return;
+        };
+        let remaining = match map.get_mut(&self.registry_key) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                *n
+            }
+            _ => {
+                map.remove(&self.registry_key);
+                0
+            }
+        };
+        if remaining > 0 {
+            tracing::debug!(
+                "device '{}' still has {remaining} live handle(s); not finalizing",
+                self.prefix
+            );
+            return;
+        }
+        // Last handle: finalize while holding the registry lock so a
+        // concurrent `load` re-initializes only after finalize returned.
+        // SAFETY: resolved from the library with the QDMI signature.
         let ret = unsafe { (self.fn_device_finalize)() };
         if ffi::is_success(ret) {
             tracing::debug!("device '{}' finalized", self.prefix);
