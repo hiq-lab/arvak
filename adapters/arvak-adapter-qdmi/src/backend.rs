@@ -1417,6 +1417,39 @@ mod tests {
         }
     }
 
+    /// Submission must fail before anything reaches the QDMI device: QDMI has
+    /// no device property for feed-forward, so the adapter cannot know which
+    /// `if` forms a device executes (DDSIM rejects slices, aliases, nesting
+    /// and measurements in blocks; see `arvak-qdmi/tests/ddsim_feed_forward.rs`).
+    #[tokio::test]
+    async fn test_submit_rejects_feed_forward() {
+        let backend = QdmiBackend::new();
+        let mut circuit = Circuit::with_size("ff", 2, 2);
+        circuit.h(arvak_ir::QubitId(0)).unwrap();
+        circuit
+            .measure(arvak_ir::QubitId(0), arvak_ir::ClbitId(0))
+            .unwrap();
+        circuit
+            .if_else(
+                arvak_ir::Condition::bit(arvak_ir::ClbitId(0), false),
+                |t| {
+                    t.x(arvak_ir::QubitId(1))?;
+                    Ok(())
+                },
+                |f| {
+                    f.z(arvak_ir::QubitId(1))?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        match backend.submit(&circuit, 10, None).await {
+            Err(HalError::InvalidCircuit(msg)) => {
+                assert!(msg.contains("dynamic circuits"), "{msg}");
+            }
+            other => panic!("feed-forward submission must be rejected, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn test_qdmi_validate_rejects_excessive_shots() {
         let backend = QdmiBackend::new();
