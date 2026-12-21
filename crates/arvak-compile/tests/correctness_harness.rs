@@ -412,7 +412,7 @@ fn zero_and_one_qubit_and_empty_circuits_compile() {
                 assert_eq!(dag.num_clbits(), 2, "{label}: clbits lost");
 
                 // One qubit, random 1q gates.
-                let mut rng = Rng(level as u64 * 13 + bname.len() as u64);
+                let mut rng = Rng(u64::from(level) * 13 + bname.len() as u64);
                 let mut c = Circuit::with_size("one", 1, 0);
                 for _ in 0..12 {
                     let g = loop {

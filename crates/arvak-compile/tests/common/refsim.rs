@@ -391,7 +391,7 @@ fn branch(
                     let norm = p.sqrt();
                     let mut next = vec![ZERO; sv.len()];
                     for (i, a) in sv.iter().enumerate() {
-                        if ((i & bit != 0) as usize) == outcome {
+                        if usize::from(i & bit != 0) == outcome {
                             // Reset flips |1> back to |0>.
                             let j = if !is_measure && outcome == 1 {
                                 i ^ bit
