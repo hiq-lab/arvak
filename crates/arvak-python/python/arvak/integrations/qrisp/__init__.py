@@ -10,8 +10,8 @@ Qrisp is a high-level quantum programming framework that emphasizes:
 - High-level quantum data structures (QuantumVariable)
 - Quantum sessions and compilation
 
-The backend client subclasses Qrisp's ``VirtualBackend``, so it plugs
-directly into the high-level API. All backends known to
+The backend client implements Qrisp's abstract ``qrisp.interface.Backend``
+(Qrisp >= 0.9), so it plugs directly into the high-level API. All backends known to
 ``arvak.list_backends()`` are available — sim, IQM, Scaleway, IBM,
 Quantinuum, AQT, IonQ, and more.
 
@@ -36,6 +36,10 @@ class QrispIntegration(FrameworkIntegration):
     circuits using OpenQASM as an interchange format, and provides a
     Qrisp-compatible backend client for executing circuits.
 
+    Qrisp -> Arvak conversion emits OpenQASM 3.0 directly from Qrisp's
+    instruction list (see ``converter.qrisp_to_qasm3``); Arvak -> Qrisp goes
+    through OpenQASM 2.0.
+
     Qrisp's unique features:
     - High-level quantum programming with QuantumVariable
     - Automatic uncomputation
@@ -51,12 +55,13 @@ class QrispIntegration(FrameworkIntegration):
     @property
     def required_packages(self) -> list[str]:
         """Required packages for this integration."""
-        return ["qrisp>=0.4.0"]
+        return ["qrisp>=0.9"]
 
     def is_available(self) -> bool:
-        """Check if Qrisp is installed."""
+        """Check if a supported Qrisp (>= 0.9, ``qrisp.interface.Backend``)
+        is installed."""
         try:
-            import qrisp
+            from qrisp.interface import Backend  # noqa: F401
             return True
         except ImportError:
             return False
@@ -65,7 +70,7 @@ class QrispIntegration(FrameworkIntegration):
         """Convert Qrisp circuit to Arvak.
 
         Args:
-            circuit: Qrisp QuantumCircuit or QuantumSession
+            circuit: Qrisp QuantumCircuit, QuantumSession or QuantumVariable
 
         Returns:
             Arvak Circuit
@@ -103,14 +108,15 @@ if _integration.is_available():
 
     # Expose public API at package level
     from .backend import ArvakBackendClient, ArvakProvider
-    from .converter import qrisp_to_arvak, arvak_to_qrisp
+    from .converter import arvak_to_qrisp, qrisp_to_arvak, qrisp_to_qasm3
 
     __all__ = [
         'ArvakBackendClient',
         'ArvakProvider',
-        'qrisp_to_arvak',
+        'QrispIntegration',
         'arvak_to_qrisp',
-        'QrispIntegration'
+        'qrisp_to_arvak',
+        'qrisp_to_qasm3'
     ]
 else:
     __all__ = ['QrispIntegration']
