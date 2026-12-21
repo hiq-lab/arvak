@@ -1,5 +1,7 @@
 //! AST-to-Circuit lowering for QASM3.
 
+use std::sync::OnceLock;
+
 use arvak_ir::{Circuit, ClbitId, ParameterExpression, QubitId};
 use rustc_hash::FxHashMap;
 
@@ -12,6 +14,71 @@ pub(crate) fn lower_to_circuit(program: &Program) -> ParseResult<Circuit> {
     lowerer.lower(program)
 }
 
+/// A `gate name(params) qubits { body }` definition, inlined at call sites.
+#[derive(Debug, Clone)]
+struct GateDefinition {
+    params: Vec<String>,
+    qubits: Vec<String>,
+    body: Vec<Statement>,
+}
+
+/// Maximum nesting depth when inlining gate definitions. Guards against
+/// (directly or mutually) recursive definitions.
+const MAX_GATE_INLINE_DEPTH: usize = 64;
+
+/// Definitions for `stdgates.inc` / `qelib1.inc` gates that have no native
+/// Arvak instruction. They are used only when neither a builtin nor a
+/// user definition of the same name exists. Every body is exact (no
+/// dropped global phase), so controlled or inverted uses stay correct.
+const PRELUDE_QASM: &str = r"OPENQASM 3.0;
+gate cu3(theta, phi, lambda) c, t {
+  u1((lambda + phi) / 2) c;
+  u1((lambda - phi) / 2) t;
+  cx c, t;
+  u3(-theta / 2, 0, -(phi + lambda) / 2) t;
+  cx c, t;
+  u3(theta / 2, phi, 0) t;
+}
+gate cu(theta, phi, lambda, gamma) c, t {
+  p(gamma) c;
+  cu3(theta, phi, lambda) c, t;
+}
+gate cs a, b { p(pi / 4) a; p(pi / 4) b; cx a, b; p(-pi / 4) b; cx a, b; }
+gate csdg a, b { p(-pi / 4) a; p(-pi / 4) b; cx a, b; p(pi / 4) b; cx a, b; }
+gate csx a, b { h b; cs a, b; h b; }
+gate ccz a, b, c { h c; ccx a, b, c; h c; }
+gate rzx(theta) a, b { h b; cx a, b; rz(theta) b; cx a, b; h b; }
+gate dcx a, b { cx a, b; cx b, a; }
+";
+
+/// Parsed [`PRELUDE_QASM`], keyed by lower-case gate name.
+fn prelude() -> &'static FxHashMap<String, GateDefinition> {
+    static PRELUDE: OnceLock<FxHashMap<String, GateDefinition>> = OnceLock::new();
+    PRELUDE.get_or_init(|| {
+        let program = super::parse_ast(PRELUDE_QASM).expect("built-in gate prelude must parse");
+        program
+            .statements
+            .into_iter()
+            .filter_map(|stmt| match stmt {
+                Statement::GateDef {
+                    name,
+                    params,
+                    qubits,
+                    body,
+                } => Some((
+                    name.to_lowercase(),
+                    GateDefinition {
+                        params,
+                        qubits,
+                        body,
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
 /// Lowers AST to Circuit.
 struct Lowerer {
     /// Qubit registers: name -> (`start_id`, size).
@@ -22,6 +89,8 @@ struct Lowerer {
     next_qubit: u32,
     /// Next clbit ID.
     next_clbit: u32,
+    /// User gate definitions, by exact name.
+    gate_defs: FxHashMap<String, GateDefinition>,
 }
 
 #[allow(
@@ -37,6 +106,7 @@ impl Lowerer {
             cregs: FxHashMap::default(),
             next_qubit: 0,
             next_clbit: 0,
+            gate_defs: FxHashMap::default(),
         }
     }
 
@@ -59,6 +129,24 @@ impl Lowerer {
                     let size = size.unwrap_or(1);
                     self.cregs.insert(name.clone(), (self.next_clbit, size));
                     self.next_clbit += size;
+                }
+                Statement::GateDef {
+                    name,
+                    params,
+                    qubits,
+                    body,
+                } => {
+                    if self.gate_defs.contains_key(name) {
+                        return Err(ParseError::DuplicateDeclaration(name.clone()));
+                    }
+                    self.gate_defs.insert(
+                        name.clone(),
+                        GateDefinition {
+                            params: params.clone(),
+                            qubits: qubits.clone(),
+                            body: body.clone(),
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -144,10 +232,10 @@ impl Lowerer {
             }
 
             Statement::GateDef { .. } => {
-                // Gate definitions are treated as opaque declarations: calls
-                // to known gates (prx, ecr, iswap, ...) are resolved by name
-                // in `lower_gate_call`, so the body is not needed. Calls to
-                // truly unknown gates still fail at the call site.
+                // Collected in the first pass. Calls to builtin gates (prx,
+                // ecr, iswap, ... as written by Arvak's own emitter) resolve
+                // to the native instruction; any other call is inlined from
+                // its definition in `apply_gate`.
                 Ok(())
             }
 
@@ -168,14 +256,170 @@ impl Lowerer {
     }
 
     fn lower_gate_call(&self, circuit: &mut Circuit, call: &GateCall) -> ParseResult<()> {
-        let qubits = self.resolve_qubits(&call.qubits)?;
         let params: Vec<_> = call
             .params
             .iter()
             .map(expr_to_param)
             .collect::<ParseResult<_>>()?;
+        let operands = call
+            .qubits
+            .iter()
+            .map(|r| self.resolve_qubits(std::slice::from_ref(r)))
+            .collect::<ParseResult<Vec<_>>>()?;
+        self.apply_broadcast(circuit, &call.name, &params, &operands, 0)
+    }
 
-        match call.name.to_lowercase().as_str() {
+    /// Apply a gate call whose operands may be whole registers.
+    ///
+    /// A call with one operand passes all of its qubits to the gate (the
+    /// single-qubit gates apply themselves to each one). With two or more
+    /// operands, OpenQASM broadcasting applies: every register operand must
+    /// have the same length `n`, single qubits are reused, and the gate is
+    /// applied `n` times (`cx a, b;` = `cx a[i], b[i];` for each `i`).
+    fn apply_broadcast(
+        &self,
+        circuit: &mut Circuit,
+        name: &str,
+        params: &[ParameterExpression],
+        operands: &[Vec<QubitId>],
+        depth: usize,
+    ) -> ParseResult<()> {
+        if operands.len() < 2 || operands.iter().all(|o| o.len() == 1) {
+            return self.apply_gate(circuit, name, params, operands.concat(), depth);
+        }
+        let mut width = None;
+        for operand in operands.iter().filter(|o| o.len() != 1) {
+            match width {
+                None => width = Some(operand.len()),
+                Some(w) if w == operand.len() => {}
+                Some(w) => {
+                    return Err(ParseError::Generic(format!(
+                        "gate '{name}': cannot broadcast registers of size {w} and {}",
+                        operand.len()
+                    )));
+                }
+            }
+        }
+        let width = width.unwrap_or(0);
+        if width == 0 {
+            return Err(ParseError::Generic(format!(
+                "gate '{name}': empty register operand"
+            )));
+        }
+        for i in 0..width {
+            let qubits = operands
+                .iter()
+                .map(|o| if o.len() == 1 { o[0] } else { o[i] })
+                .collect();
+            self.apply_gate(circuit, name, params, qubits, depth)?;
+        }
+        Ok(())
+    }
+
+    /// Look up a non-builtin gate: user definitions first (exact name), then
+    /// the `stdgates.inc` / `qelib1.inc` prelude.
+    fn gate_definition<'a>(&'a self, name: &str) -> Option<&'a GateDefinition> {
+        self.gate_defs
+            .get(name)
+            .or_else(|| prelude().get(&name.to_lowercase()))
+    }
+
+    /// Inline a gate definition at a call site.
+    fn inline_gate(
+        &self,
+        circuit: &mut Circuit,
+        name: &str,
+        def: &GateDefinition,
+        params: &[ParameterExpression],
+        qubits: &[QubitId],
+        depth: usize,
+    ) -> ParseResult<()> {
+        if depth >= MAX_GATE_INLINE_DEPTH {
+            return Err(ParseError::Generic(format!(
+                "gate '{name}': definitions nested deeper than {MAX_GATE_INLINE_DEPTH} \
+                 levels (recursive gate definition?)"
+            )));
+        }
+        check_param_count(name, params, def.params.len())?;
+        // A one-qubit definition called on a register applies to each qubit.
+        if def.qubits.len() == 1 && qubits.len() > 1 {
+            for q in qubits {
+                self.inline_gate(circuit, name, def, params, std::slice::from_ref(q), depth)?;
+            }
+            return Ok(());
+        }
+        check_qubit_count(name, qubits, def.qubits.len())?;
+
+        let penv: FxHashMap<String, ParameterExpression> = def
+            .params
+            .iter()
+            .cloned()
+            .zip(params.iter().cloned())
+            .collect();
+        let qenv: FxHashMap<&str, QubitId> = def
+            .qubits
+            .iter()
+            .map(String::as_str)
+            .zip(qubits.iter().copied())
+            .collect();
+        let resolve = |r: &QubitRef| -> ParseResult<QubitId> {
+            match r {
+                QubitRef::Single {
+                    register,
+                    index: None,
+                } => qenv
+                    .get(register.as_str())
+                    .copied()
+                    .ok_or_else(|| ParseError::UndefinedIdentifier(register.clone())),
+                _ => Err(ParseError::Generic(format!(
+                    "gate '{name}': gate bodies may only use the gate's qubit arguments"
+                ))),
+            }
+        };
+
+        for stmt in &def.body {
+            match stmt {
+                Statement::Gate(inner) => {
+                    let inner_params = inner
+                        .params
+                        .iter()
+                        .map(|e| expr_to_param_in(e, &penv))
+                        .collect::<ParseResult<Vec<_>>>()?;
+                    let inner_qubits = inner
+                        .qubits
+                        .iter()
+                        .map(&resolve)
+                        .collect::<ParseResult<Vec<_>>>()?;
+                    self.apply_gate(circuit, &inner.name, &inner_params, inner_qubits, depth + 1)?;
+                }
+                Statement::Barrier { qubits: refs } => {
+                    let ids = refs.iter().map(&resolve).collect::<ParseResult<Vec<_>>>()?;
+                    if ids.is_empty() {
+                        circuit.barrier(qubits.to_vec())?;
+                    } else {
+                        circuit.barrier(ids)?;
+                    }
+                }
+                other => {
+                    return Err(ParseError::Generic(format!(
+                        "gate '{name}': unsupported statement in gate body: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply one gate to concrete qubits: builtins first, then definitions.
+    fn apply_gate(
+        &self,
+        circuit: &mut Circuit,
+        name: &str,
+        params: &[ParameterExpression],
+        qubits: Vec<QubitId>,
+        depth: usize,
+    ) -> ParseResult<()> {
+        match name.to_lowercase().as_str() {
             // Global phase: no instruction, only the circuit's global phase
             // changes. Qubit operands (as exported by Qrisp) do not change
             // that. A symbolic angle cannot be stored in the f64 phase and is
@@ -268,28 +512,28 @@ impl Lowerer {
                 Ok(())
             }
             "rx" => {
-                check_param_count("rx", &params, 1)?;
+                check_param_count("rx", params, 1)?;
                 for q in qubits {
                     circuit.rx(params[0].clone(), q)?;
                 }
                 Ok(())
             }
             "ry" => {
-                check_param_count("ry", &params, 1)?;
+                check_param_count("ry", params, 1)?;
                 for q in qubits {
                     circuit.ry(params[0].clone(), q)?;
                 }
                 Ok(())
             }
             "rz" => {
-                check_param_count("rz", &params, 1)?;
+                check_param_count("rz", params, 1)?;
                 for q in qubits {
                     circuit.rz(params[0].clone(), q)?;
                 }
                 Ok(())
             }
             "p" | "phase" => {
-                check_param_count("p", &params, 1)?;
+                check_param_count("p", params, 1)?;
                 for q in qubits {
                     circuit.p(params[0].clone(), q)?;
                 }
@@ -297,7 +541,7 @@ impl Lowerer {
             }
             // OpenQASM 2 (qelib1.inc) aliases.
             "u1" => {
-                check_param_count("u1", &params, 1)?;
+                check_param_count("u1", params, 1)?;
                 for q in qubits {
                     circuit.p(params[0].clone(), q)?;
                 }
@@ -305,7 +549,7 @@ impl Lowerer {
             }
             "u2" => {
                 // u2(φ, λ) = U(π/2, φ, λ)
-                check_param_count("u2", &params, 2)?;
+                check_param_count("u2", params, 2)?;
                 for q in qubits {
                     circuit.u(
                         ParameterExpression::Div(
@@ -320,7 +564,7 @@ impl Lowerer {
                 Ok(())
             }
             "u" | "u3" => {
-                check_param_count("u", &params, 3)?;
+                check_param_count("u", params, 3)?;
                 for q in qubits {
                     circuit.u(params[0].clone(), params[1].clone(), params[2].clone(), q)?;
                 }
@@ -329,7 +573,7 @@ impl Lowerer {
             // `r` is the Qiskit/IQM name for the phased-RX rotation:
             // R(theta, phi) = PRX(theta, phi).
             "prx" | "r" => {
-                check_param_count("prx", &params, 2)?;
+                check_param_count("prx", params, 2)?;
                 for q in qubits {
                     circuit.prx(params[0].clone(), params[1].clone(), q)?;
                 }
@@ -368,13 +612,13 @@ impl Lowerer {
                 Ok(())
             }
             "crz" => {
-                check_param_count("crz", &params, 1)?;
+                check_param_count("crz", params, 1)?;
                 check_qubit_count("crz", &qubits, 2)?;
                 circuit.crz(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
             }
             "cp" | "cphase" | "cu1" => {
-                check_param_count("cp", &params, 1)?;
+                check_param_count("cp", params, 1)?;
                 check_qubit_count("cp", &qubits, 2)?;
                 circuit.cp(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
@@ -385,31 +629,31 @@ impl Lowerer {
                 Ok(())
             }
             "crx" => {
-                check_param_count("crx", &params, 1)?;
+                check_param_count("crx", params, 1)?;
                 check_qubit_count("crx", &qubits, 2)?;
                 circuit.crx(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
             }
             "cry" => {
-                check_param_count("cry", &params, 1)?;
+                check_param_count("cry", params, 1)?;
                 check_qubit_count("cry", &qubits, 2)?;
                 circuit.cry(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
             }
             "rxx" => {
-                check_param_count("rxx", &params, 1)?;
+                check_param_count("rxx", params, 1)?;
                 check_qubit_count("rxx", &qubits, 2)?;
                 circuit.rxx(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
             }
             "ryy" => {
-                check_param_count("ryy", &params, 1)?;
+                check_param_count("ryy", params, 1)?;
                 check_qubit_count("ryy", &qubits, 2)?;
                 circuit.ryy(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
             }
             "rzz" => {
-                check_param_count("rzz", &params, 1)?;
+                check_param_count("rzz", params, 1)?;
                 check_qubit_count("rzz", &qubits, 2)?;
                 circuit.rzz(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
@@ -427,7 +671,10 @@ impl Lowerer {
                 Ok(())
             }
 
-            other => Err(ParseError::UnknownGate(other.to_string())),
+            other => match self.gate_definition(name) {
+                Some(def) => self.inline_gate(circuit, name, def, params, &qubits, depth),
+                None => Err(ParseError::UnknownGate(other.to_string())),
+            },
         }
     }
 
@@ -549,24 +796,46 @@ fn const_u64(expr: &Expression) -> ParseResult<u64> {
 }
 
 /// Convert AST expression to `ParameterExpression`.
-#[allow(clippy::cast_precision_loss)]
 fn expr_to_param(expr: &Expression) -> ParseResult<ParameterExpression> {
+    expr_to_param_in(expr, &FxHashMap::default())
+}
+
+/// Convert an AST expression, substituting identifiers bound in `env`
+/// (the parameters of the gate definition being inlined).
+#[allow(clippy::cast_precision_loss)]
+fn expr_to_param_in(
+    expr: &Expression,
+    env: &FxHashMap<String, ParameterExpression>,
+) -> ParseResult<ParameterExpression> {
     Ok(match expr {
         Expression::Int(v) => ParameterExpression::Constant(*v as f64),
         Expression::Float(v) => ParameterExpression::Constant(*v),
         Expression::Pi => ParameterExpression::Pi,
         Expression::Tau => ParameterExpression::Constant(std::f64::consts::TAU),
         Expression::Euler => ParameterExpression::Constant(std::f64::consts::E),
-        Expression::Identifier(name) => ParameterExpression::Symbol(name.clone()),
-        Expression::Neg(e) => ParameterExpression::Neg(Box::new(expr_to_param(e)?)),
+        Expression::Identifier(name) => match env.get(name) {
+            Some(value) => value.clone(),
+            None => ParameterExpression::Symbol(name.clone()),
+        },
+        Expression::Neg(e) => ParameterExpression::Neg(Box::new(expr_to_param_in(e, env)?)),
         Expression::BinOp { left, op, right } => {
-            let l = Box::new(expr_to_param(left)?);
-            let r = Box::new(expr_to_param(right)?);
+            let l = expr_to_param_in(left, env)?;
+            let r = expr_to_param_in(right, env)?;
             match op {
-                BinOp::Add => ParameterExpression::Add(l, r),
-                BinOp::Sub => ParameterExpression::Sub(l, r),
-                BinOp::Mul => ParameterExpression::Mul(l, r),
-                BinOp::Div => ParameterExpression::Div(l, r),
+                BinOp::Add => ParameterExpression::Add(Box::new(l), Box::new(r)),
+                BinOp::Sub => ParameterExpression::Sub(Box::new(l), Box::new(r)),
+                BinOp::Mul => ParameterExpression::Mul(Box::new(l), Box::new(r)),
+                BinOp::Div => ParameterExpression::Div(Box::new(l), Box::new(r)),
+                BinOp::Pow | BinOp::Mod => {
+                    // No symbolic form exists; fold constant operands.
+                    let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) else {
+                        return Err(ParseError::Generic(format!(
+                            "Operator {op:?} needs constant operands in a parameter"
+                        )));
+                    };
+                    let v = if *op == BinOp::Pow { a.powf(b) } else { a % b };
+                    finite_constant(v, &format!("{op:?}"))?
+                }
                 _ => {
                     return Err(ParseError::Generic(format!(
                         "Unsupported operator in parameter: {op:?}"
@@ -574,24 +843,34 @@ fn expr_to_param(expr: &Expression) -> ParseResult<ParameterExpression> {
                 }
             }
         }
-        Expression::Paren(e) => expr_to_param(e)?,
-        Expression::FnCall { name, args: _ } => {
-            // Handle common math functions
-            match name.as_str() {
-                "sin" | "cos" | "tan" | "exp" | "ln" | "sqrt" => {
-                    // For now, try to evaluate if constant
-                    if let Some(v) = expr.as_f64() {
-                        ParameterExpression::Constant(v)
-                    } else {
-                        return Err(ParseError::Generic(format!(
-                            "Cannot evaluate function {name} with symbolic arguments"
-                        )));
-                    }
-                }
+        Expression::Paren(e) => expr_to_param_in(e, env)?,
+        Expression::FnCall { name, args } => {
+            let func: fn(f64) -> f64 = match name.as_str() {
+                "sin" => f64::sin,
+                "cos" => f64::cos,
+                "tan" => f64::tan,
+                "arcsin" | "asin" => f64::asin,
+                "arccos" | "acos" => f64::acos,
+                "arctan" | "atan" => f64::atan,
+                "exp" => f64::exp,
+                "ln" | "log" => f64::ln,
+                "sqrt" => f64::sqrt,
                 _ => {
                     return Err(ParseError::Generic(format!("Unknown function: {name}")));
                 }
-            }
+            };
+            let [arg] = args.as_slice() else {
+                return Err(ParseError::Generic(format!(
+                    "Function {name} expects 1 argument, got {}",
+                    args.len()
+                )));
+            };
+            let Some(x) = expr_to_param_in(arg, env)?.as_f64() else {
+                return Err(ParseError::Generic(format!(
+                    "Cannot evaluate function {name} with symbolic arguments"
+                )));
+            };
+            finite_constant(func(x), name)?
         }
         _ => {
             return Err(ParseError::Generic(format!(
@@ -599,6 +878,16 @@ fn expr_to_param(expr: &Expression) -> ParseResult<ParameterExpression> {
             )));
         }
     })
+}
+
+fn finite_constant(value: f64, what: &str) -> ParseResult<ParameterExpression> {
+    if value.is_finite() {
+        Ok(ParameterExpression::Constant(value))
+    } else {
+        Err(ParseError::Generic(format!(
+            "{what} evaluates to a non-finite value ({value})"
+        )))
+    }
 }
 
 fn check_param_count(
