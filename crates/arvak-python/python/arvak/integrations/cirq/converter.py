@@ -2,6 +2,10 @@
 
 This module provides functions to convert between Cirq and Arvak circuit formats
 using OpenQASM as an interchange format.
+
+Classically controlled operations (``with_classical_controls`` with
+``KeyCondition``, ``SympyCondition`` or ``BitMaskKeyCondition``) convert in
+both directions; see :mod:`arvak.integrations.cirq._feedforward`.
 """
 
 from __future__ import annotations
@@ -61,11 +65,15 @@ def cirq_to_arvak(circuit: 'cirq.AbstractCircuit',
             ``sorted(circuit.all_qubits())`` (idle qubits are dropped).
 
     Returns:
-        Arvak Circuit instance
+        Arvak Circuit instance. A classically controlled operation becomes
+        one or more if blocks on the classical register of each
+        measurement key it reads (``m_<key>``).
 
     Raises:
         ImportError: If cirq is not installed
-        ValueError: If circuit cannot be converted
+        ValueError: If circuit cannot be converted (unresolved parameters,
+            a condition on a key that is never measured, or on more than
+            ``MAX_CONDITION_BITS`` bits)
 
     Example:
         >>> import cirq
@@ -107,9 +115,17 @@ def cirq_to_arvak(circuit: 'cirq.AbstractCircuit',
             raise ValueError(
                 f"qubits does not cover circuit qubits {sorted(missing_q)}"
             )
-    qasm2_str = circuit.to_qasm(precision=QASM_PRECISION,
-                                qubit_order=qubit_order)
-    qasm3_str = _rewrite_legacy_gates(_qasm2_to_qasm3(qasm2_str))
+    from ._feedforward import cirq_feedforward_qasm3, has_classical_controls
+
+    if has_classical_controls(circuit):
+        qasm3_str, _ = cirq_feedforward_qasm3(
+            circuit, qubit_order, QASM_PRECISION,
+            lambda q2: _rewrite_legacy_gates(_qasm2_to_qasm3(q2)),
+        )
+    else:
+        qasm2_str = circuit.to_qasm(precision=QASM_PRECISION,
+                                    qubit_order=qubit_order)
+        qasm3_str = _rewrite_legacy_gates(_qasm2_to_qasm3(qasm2_str))
 
     # Import into Arvak
     arvak_circuit = arvak.from_qasm(qasm3_str)
@@ -135,11 +151,15 @@ def arvak_to_cirq(circuit: 'arvak.Circuit',
 
     Returns:
         Cirq Circuit instance. Measurements are keyed per classical bit
-        (``'c_0'``, ``'c_1'``, ...).
+        (``'c_0'``, ``'c_1'``, ...). Operations inside if/else blocks carry
+        the block's condition on those keys (``with_classical_controls``);
+        else bodies carry the negated condition.
 
     Raises:
         ImportError: If cirq is not installed
-        ValueError: If circuit cannot be converted
+        ValueError: If circuit cannot be converted, e.g. an if/else block
+            contains a measurement (Cirq cannot classically control a
+            measurement)
 
     Example:
         >>> import arvak
@@ -166,17 +186,12 @@ def arvak_to_cirq(circuit: 'arvak.Circuit',
 
     import arvak
 
-    # Export Arvak circuit to OpenQASM 3.0, then down-convert to 2.0
-    qasm3_str, global_phase = _split_global_phase(arvak.to_qasm(circuit))
-    qasm2_str = _strip_barriers(_qasm3_to_qasm2(qasm3_str))
-
-    # Import into Cirq
-    cirq_circuit = circuit_from_qasm(qasm2_str)
-    # Custom gate definitions (e.g. Arvak's ``prx``) import as
-    # parameterised CircuitOperations, on which cirq.unitary fails to
-    # resolve symbolic sub-expressions like ``rz(-p1)``. Inline them.
-    cirq_circuit = cirq.unroll_circuit_op(cirq_circuit, deep=True,
-                                          tags_to_check=None)
+    if circuit.has_control_flow():
+        cirq_circuit, global_phase = _arvak_to_cirq_feedforward(
+            circuit, circuit_from_qasm)
+    else:
+        cirq_circuit, global_phase = _qasm3_to_cirq(
+            arvak.to_qasm(circuit), circuit_from_qasm)
     if global_phase:
         # QASM 2.0 cannot carry Arvak's gphase; re-attach it losslessly.
         import numpy as np
@@ -196,3 +211,84 @@ def arvak_to_cirq(circuit: 'arvak.Circuit',
         )
 
     return cirq_circuit
+
+
+def _qasm3_to_cirq(qasm3: str, circuit_from_qasm):
+    """Straight-line Arvak OpenQASM 3 -> (Cirq circuit, global phase)."""
+    import cirq
+
+    qasm3_str, global_phase = _split_global_phase(qasm3)
+    qasm2_str = _strip_barriers(_qasm3_to_qasm2(qasm3_str))
+    cirq_circuit = circuit_from_qasm(qasm2_str)
+    # Custom gate definitions (e.g. Arvak's ``prx``) import as
+    # parameterised CircuitOperations, on which cirq.unitary fails to
+    # resolve symbolic sub-expressions like ``rz(-p1)``. Inline them.
+    cirq_circuit = cirq.unroll_circuit_op(cirq_circuit, deep=True,
+                                          tags_to_check=None)
+    return cirq_circuit, global_phase
+
+
+def _arvak_to_cirq_feedforward(circuit, circuit_from_qasm):
+    """Arvak circuit with if/else blocks -> (Cirq circuit, global phase)."""
+    import cirq
+
+    from ._feedforward import clbit_keys, segments
+
+    header, _ = segments(circuit)
+    keys = clbit_keys(header)
+    measured: set[str] = set()
+    out = cirq.Circuit()
+    phase = 0.0
+    for op in _feedforward_ops(circuit, keys, measured, circuit_from_qasm,
+                               top=True):
+        if isinstance(op, float):
+            phase += op
+        else:
+            out.append(op)
+    return out, phase
+
+
+def _feedforward_ops(circuit, keys, measured, circuit_from_qasm, top=False):
+    """Yield the Cirq operations (and top-level phases) of ``circuit``."""
+    import sympy
+
+    from ._feedforward import condition_expr, cirq_condition, program_text, segments
+
+    header, items = segments(circuit)
+    for kind, payload in items:
+        if kind == 'ops':
+            part, phase = _qasm3_to_cirq(program_text(header, payload),
+                                         circuit_from_qasm)
+            for op in part.all_operations():
+                keys_here = {str(k) for k in cirq_measurement_keys(op)}
+                if keys_here and not top:
+                    raise ValueError(
+                        "Measurement inside an if/else block cannot be "
+                        "converted to Cirq: Cirq does not classically "
+                        "control measurements."
+                    )
+                measured |= keys_here
+                yield op
+            if phase and top:
+                yield float(phase)
+            continue
+        block = payload
+        cond = condition_expr(block.condition, keys, measured)
+        for body, expr in ((block.true_body, cond),
+                           (block.false_body, sympy.Not(cond))):
+            expr = sympy.simplify_logic(expr)
+            if expr is sympy.false:
+                continue
+            for op in _feedforward_ops(body, keys, measured, circuit_from_qasm):
+                if isinstance(op, float):
+                    continue
+                if expr is sympy.true:
+                    yield op
+                else:
+                    yield op.with_classical_controls(cirq_condition(expr))
+
+
+def cirq_measurement_keys(op):
+    import cirq
+
+    return cirq.measurement_key_objs(op)

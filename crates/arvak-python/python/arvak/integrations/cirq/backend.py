@@ -6,7 +6,8 @@ works anywhere Cirq expects one (``sampler.sample``, ``run_batch``, pandas
 result data, plotting helpers, …) and returns standard ``cirq.ResultDict``
 objects.
 
-Circuits are serialized to OpenQASM with ``cirq.qasm`` and executed via
+Circuits are serialized to OpenQASM with ``cirq.qasm`` (plus OpenQASM 3
+``if`` blocks for classically controlled operations) and executed via
 ``arvak.backend_for(name)`` — any backend from ``arvak.list_backends()``
 works: ``sim`` (default, local Rust statevector simulator), IQM, Scaleway,
 IBM, Quantinuum, AQT, IonQ, … Hardware backends read credentials from the
@@ -79,8 +80,10 @@ class ArvakSampler(cirq.Sampler):
         """Run the circuit for every parameter resolver in the sweep.
 
         Args:
-            program: Cirq circuit to execute. All measurements must be
-                terminal.
+            program: Cirq circuit to execute. Mid-circuit measurements
+                and classically controlled operations need a backend with
+                dynamic circuits (``sim``); otherwise all measurements
+                must be terminal.
             params: Parameters to sweep over (``None`` for none).
             repetitions: Number of shots per resolver (``>= 0``).
 
@@ -89,7 +92,9 @@ class ArvakSampler(cirq.Sampler):
 
         Raises:
             ValueError: on negative repetitions, unresolved symbols,
-                non-terminal or missing measurements.
+                missing or duplicate measurement keys, or mid-circuit
+                measurement / classical control on a backend without
+                dynamic circuits.
         """
         if isinstance(repetitions, bool) or not isinstance(
                 repetitions, (int, np.integer)):
@@ -163,27 +168,46 @@ class ArvakSampler(cirq.Sampler):
         stripped = flat.map_operations(strip)
         return stripped, key_qubits, key_invert
 
+    def _supports(self, feature: str) -> bool:
+        try:
+            return feature in self._native.capabilities().features
+        except Exception:  # noqa: BLE001 - unknown capabilities: be conservative
+            return False
+
     def _sample(self, program: 'cirq.AbstractCircuit',
                 repetitions: int) -> dict[str, 'np.ndarray']:
         """Execute one resolved circuit; return per-key measurement arrays.
 
-        The circuit is exported with ``cirq.qasm`` (one classical register
-        per measurement key) and run on the native backend. Arvak returns
+        The circuit is exported to OpenQASM (one classical register per
+        measurement key) and run on the native backend. Arvak returns
         counts keyed by the concatenated classical bits — declaration
-        order, bit 0 rightmost — which are mapped back to each key's
-        qubits by parsing the emitted ``measure`` statements.
-        """
-        from .._qasm import qasm2_to_qasm3
-        from .converter import QASM_PRECISION
+        order, bit 0 rightmost — which are mapped back to each key.
 
-        program, key_qubits, key_invert = self._strip_measurements(program)
-        if (not program.are_all_measurements_terminal()
-                or any(cirq.control_keys(op)
-                       for op in program.all_operations())):
+        Mid-circuit measurements and classically controlled operations
+        run on backends that advertise ``mid_circuit_measurement`` /
+        ``dynamic_circuits`` (e.g. ``sim``); other backends only accept
+        terminal measurements.
+        """
+        flat = cirq.unroll_circuit_op(
+            cirq.Circuit(program) if not isinstance(program, cirq.Circuit)
+            else program,
+            deep=True, tags_to_check=None,
+        )
+        stripped, key_qubits, key_invert = self._strip_measurements(flat)
+        controlled = any(cirq.control_keys(op) for op in stripped.all_operations())
+        mid_circuit = not stripped.are_all_measurements_terminal()
+        if controlled and not self._supports('dynamic_circuits'):
             raise ValueError(
-                "ArvakSampler only supports terminal measurements; "
-                "mid-circuit measurement and classically controlled "
-                "operations are not supported."
+                f"Backend '{self.backend_name}' only supports terminal "
+                "measurements; classically controlled operations need a "
+                "backend with dynamic circuits (e.g. 'sim')."
+            )
+        if mid_circuit and not (self._supports('mid_circuit_measurement')
+                                or self._supports('dynamic_circuits')):
+            raise ValueError(
+                f"Backend '{self.backend_name}' only supports terminal "
+                "measurements; mid-circuit measurement needs a backend "
+                "with dynamic circuits (e.g. 'sim')."
             )
         if not key_qubits:
             raise ValueError(
@@ -198,7 +222,43 @@ class ArvakSampler(cirq.Sampler):
             }
 
         # cirq.qasm indexes qubits in sorted order
-        ordered_qubits = sorted(program.all_qubits())
+        ordered_qubits = sorted(stripped.all_qubits())
+        if controlled or mid_circuit:
+            qasm3, key_clbits, total_clbits = self._dynamic_qasm(
+                flat, ordered_qubits)
+            # Inverted measurements are exported as x; measure; x, so the
+            # recorded bit (and every condition on it) is already inverted.
+            key_invert = {k: np.zeros_like(v) for k, v in key_invert.items()}
+        else:
+            qasm3, key_clbits, total_clbits = self._terminal_qasm(
+                stripped, ordered_qubits, key_qubits)
+
+        result = self._native.run(qasm3, repetitions)
+
+        counts = [(bs.replace(' ', '').zfill(total_clbits), int(n))
+                  for bs, n in result.counts.items() if int(n) > 0]
+        weights = np.array([n for _, n in counts], dtype=np.int64)
+        shots = int(weights.sum())
+        perm = self._prng.permutation(shots)
+
+        measurements: dict[str, np.ndarray] = {}
+        for key, qubits in key_qubits.items():
+            # String index of each of this key's bits, in key qubit order.
+            cols = [total_clbits - 1 - c for c in key_clbits[key]]
+            table = np.array(
+                [[int(bs[c]) for c in cols] for bs, _ in counts],
+                dtype=np.int8,
+            ).reshape(len(counts), len(qubits))
+            rows = np.repeat(table, weights, axis=0)[perm]
+            measurements[key] = rows ^ key_invert[key]
+        return measurements
+
+    @staticmethod
+    def _terminal_qasm(program, ordered_qubits, key_qubits):
+        """QASM 3 and the global clbit of every key bit (terminal only)."""
+        from .._qasm import qasm2_to_qasm3
+        from .converter import QASM_PRECISION
+
         qasm2 = program.to_qasm(precision=QASM_PRECISION,
                                 qubit_order=ordered_qubits)
 
@@ -220,28 +280,34 @@ class ArvakSampler(cirq.Sampler):
             if m:
                 qubit_to_clbit[int(m.group(1))] = \
                     creg_offset[m.group(2)] + int(m.group(3))
-
-        result = self._native.run(qasm2_to_qasm3(qasm2), repetitions)
-
         qubit_index = {q: i for i, q in enumerate(ordered_qubits)}
-        counts = [(bs.replace(' ', '').zfill(total_clbits), int(n))
-                  for bs, n in result.counts.items() if int(n) > 0]
-        weights = np.array([n for _, n in counts], dtype=np.int64)
-        shots = int(weights.sum())
-        perm = self._prng.permutation(shots)
+        key_clbits = {
+            key: [qubit_to_clbit[qubit_index[q]] for q in qubits]
+            for key, qubits in key_qubits.items()
+        }
+        return qasm2_to_qasm3(qasm2), key_clbits, total_clbits
 
-        measurements: dict[str, np.ndarray] = {}
-        for key, qubits in key_qubits.items():
-            # String index of each of this key's bits, in key qubit order.
-            cols = [total_clbits - 1 - qubit_to_clbit[qubit_index[q]]
-                    for q in qubits]
-            table = np.array(
-                [[int(bs[c]) for c in cols] for bs, _ in counts],
-                dtype=np.int8,
-            ).reshape(len(counts), len(qubits))
-            rows = np.repeat(table, weights, axis=0)[perm]
-            measurements[key] = rows ^ key_invert[key]
-        return measurements
+    @staticmethod
+    def _dynamic_qasm(program, ordered_qubits):
+        """QASM 3 with if blocks and the global clbits of every key."""
+        from .._qasm import qasm2_to_qasm3
+        from ._feedforward import cirq_feedforward_qasm3
+        from .converter import QASM_PRECISION, _rewrite_legacy_gates
+
+        qasm3, key_reg = cirq_feedforward_qasm3(
+            program, ordered_qubits, QASM_PRECISION,
+            lambda q2: _rewrite_legacy_gates(qasm2_to_qasm3(q2)),
+        )
+        offset: dict[str, int] = {}
+        total_clbits = 0
+        for m in re.finditer(r'(?m)^\s*bit\[(\d+)\]\s+(\w+);', qasm3):
+            offset[m.group(2)] = total_clbits
+            total_clbits += int(m.group(1))
+        key_clbits = {
+            key: [offset[reg] + i for i in range(width)]
+            for key, (reg, width) in key_reg.items()
+        }
+        return qasm3, key_clbits, total_clbits
 
     def __repr__(self) -> str:
         return f"<ArvakSampler('{self.name}')>"

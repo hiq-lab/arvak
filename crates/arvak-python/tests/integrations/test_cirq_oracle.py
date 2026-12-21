@@ -872,19 +872,41 @@ class TestSamplerAPI:
             ArvakSampler().run(c, repetitions=2)
 
     def test_classically_controlled_rejected(self):
+        """Rejected on a backend without dynamic circuits (ddsim)."""
         q = cirq.LineQubit.range(2)
         c = cirq.Circuit(cirq.measure(q[0], key='a'),
                          cirq.X(q[1]).with_classical_controls('a'),
                          cirq.measure(q[1], key='b'))
         with pytest.raises(ValueError, match="terminal"):
-            ArvakSampler().run(c, repetitions=2)
+            ArvakSampler('ddsim').run(c, repetitions=2)
+
+    def test_classically_controlled_on_sim(self):
+        """Since 3.0 the sim backend runs feed-forward: b always equals a,
+        and both are uniformly distributed (checked against Cirq)."""
+        q = cirq.LineQubit.range(2)
+        c = cirq.Circuit(cirq.H(q[0]), cirq.measure(q[0], key='a'),
+                         cirq.X(q[1]).with_classical_controls('a'),
+                         cirq.measure(q[1], key='b'))
+        res = ArvakSampler(seed=1).run(c, repetitions=4000)
+        assert (res.measurements['a'] == res.measurements['b']).all()
+        assert 1700 < int(res.measurements['a'].sum()) < 2300
 
     def test_mid_circuit_inside_subcircuit_rejected(self):
+        """Rejected on a backend without dynamic circuits (ddsim)."""
         q = cirq.LineQubit(0)
         sub = cirq.FrozenCircuit(cirq.measure(q, key='a'), cirq.X(q))
         c = cirq.Circuit(cirq.CircuitOperation(sub), cirq.measure(q, key='b'))
         with pytest.raises(ValueError, match="terminal"):
-            ArvakSampler().run(c, repetitions=2)
+            ArvakSampler('ddsim').run(c, repetitions=2)
+
+    def test_mid_circuit_inside_subcircuit_on_sim(self):
+        """Since 3.0: a = 0 and b = 1 on every shot, as in Cirq."""
+        q = cirq.LineQubit(0)
+        sub = cirq.FrozenCircuit(cirq.measure(q, key='a'), cirq.X(q))
+        c = cirq.Circuit(cirq.CircuitOperation(sub), cirq.measure(q, key='b'))
+        res = ArvakSampler().run(c, repetitions=5)
+        assert res.measurements['a'].ravel().tolist() == [0] * 5
+        assert res.measurements['b'].ravel().tolist() == [1] * 5
 
     def test_duplicate_key_rejected(self):
         q = cirq.LineQubit.range(2)

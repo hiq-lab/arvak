@@ -365,7 +365,8 @@ class TestCirqSamplerInterface:
         assert p1[2] == 1.0
 
     def test_mid_circuit_measurement_rejected(self):
-        """Non-terminal measurements raise instead of returning garbage."""
+        """Non-terminal measurements raise instead of returning garbage on
+        a backend without dynamic circuits (ddsim)."""
         from arvak.integrations.cirq import ArvakSampler
 
         q = cirq.LineQubit.range(1)
@@ -375,7 +376,24 @@ class TestCirqSamplerInterface:
             cirq.measure(q[0], key='late'),
         )
         with pytest.raises(ValueError, match="terminal"):
-            ArvakSampler('sim').run(circuit, repetitions=10)
+            ArvakSampler('ddsim').run(circuit, repetitions=10)
+
+    def test_mid_circuit_measurement_on_sim(self):
+        """Since 3.0 the sim backend (dynamic circuits) samples mid-circuit
+        measurements; the outcome is deterministic and equals Cirq's."""
+        from arvak.integrations.cirq import ArvakSampler
+
+        q = cirq.LineQubit.range(1)
+        circuit = cirq.Circuit(
+            cirq.measure(q[0], key='early'),
+            cirq.X(q[0]),
+            cirq.measure(q[0], key='late'),
+        )
+        res = ArvakSampler('sim').run(circuit, repetitions=10)
+        ref = cirq.Simulator().run(circuit, repetitions=10)
+        for key in ('early', 'late'):
+            assert res.measurements[key].tolist() == ref.measurements[key].tolist()
+        assert res.measurements['late'].ravel().tolist() == [1] * 10
 
     def test_no_measurement_rejected(self):
         """Circuits without measurements raise a clear error."""
