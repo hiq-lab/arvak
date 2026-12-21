@@ -366,6 +366,11 @@ impl Gate {
     }
 
     /// Add a classical condition to the gate.
+    ///
+    /// Note: classically-conditioned gates are not supported yet —
+    /// [`CircuitDag::apply`](crate::CircuitDag::apply) rejects them with
+    /// [`IrError::UnsupportedCondition`](crate::IrError::UnsupportedCondition)
+    /// rather than silently executing them unconditionally.
     #[must_use]
     pub fn with_condition(mut self, condition: ClassicalCondition) -> Self {
         self.condition = Some(condition);
