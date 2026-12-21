@@ -13,6 +13,13 @@ fn run_pipeline(
     basis_gates: Option<PyBasisGates>,
     optimization_level: u8,
 ) -> PyResult<(arvak_ir::Circuit, arvak_compile::PropertySet)> {
+    // The pass manager clamps to 3; from Python a level above 3 is almost
+    // always a typo, so it is rejected instead of silently lowered.
+    if optimization_level > 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "optimization_level must be 0, 1, 2 or 3, got {optimization_level}"
+        )));
+    }
     let mut props = arvak_compile::PropertySet::new();
     props.coupling_map = coupling_map.map(|cm| cm.inner);
     props.basis_gates = basis_gates.map(|bg| bg.inner);

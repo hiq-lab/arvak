@@ -236,3 +236,22 @@ def test_pulser_import_raises_instead_of_returning_empty_circuit():
         pulser_to_arvak(FakeSequence())
     with pytest.raises(TypeError):
         pulser_to_arvak(object())
+
+
+@pytest.mark.parametrize("compile_fn", ["compile", "compile_with_layout"])
+@pytest.mark.parametrize("level", [4, 7, 255])
+def test_optimization_level_above_three_is_rejected(compile_fn, level):
+    c = arvak.Circuit("t", num_qubits=2)
+    c.h(0)
+    c.cx(0, 1)
+    with pytest.raises(ValueError, match="optimization_level"):
+        getattr(arvak, compile_fn)(c, optimization_level=level)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+def test_optimization_levels_zero_to_three_still_compile(level):
+    c = arvak.Circuit("t", num_qubits=2)
+    c.h(0)
+    c.cx(0, 1)
+    out = arvak.compile(c, optimization_level=level)
+    assert Operator(arvak_to_qiskit(out)).equiv(Operator(arvak_to_qiskit(c)))
