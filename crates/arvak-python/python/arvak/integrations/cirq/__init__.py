@@ -54,7 +54,9 @@ class CirqIntegration(FrameworkIntegration):
     @property
     def required_packages(self) -> list[str]:
         """Required packages for this integration."""
-        return ["cirq>=1.0.0", "cirq-core>=1.0.0"]
+        # cirq-core is enough; ply is needed by Cirq's QASM importer
+        # (arvak_to_cirq). The full ``cirq`` metapackage is not required.
+        return ["cirq-core>=1.0.0", "ply>=3.11"]
 
     def is_available(self) -> bool:
         """Check if Cirq is installed."""

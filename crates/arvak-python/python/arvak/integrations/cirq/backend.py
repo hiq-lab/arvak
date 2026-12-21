@@ -16,6 +16,7 @@ environment exactly like the Qiskit / Qrisp / PennyLane integrations.
 from __future__ import annotations
 
 import re
+import warnings
 from typing import Optional, Sequence
 
 import cirq
@@ -254,6 +255,13 @@ class ArvakEngine:
     """
 
     def __init__(self, backend_name: str = 'sim'):
+        warnings.warn(
+            "ArvakEngine is deprecated since arvak 3.0 and will be removed in "
+            "4.0: it ignores processor_id and only wraps ArvakSampler. Use "
+            "ArvakSampler(backend_name) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.backend_name = backend_name
         self._sampler = ArvakSampler(backend_name)
 
