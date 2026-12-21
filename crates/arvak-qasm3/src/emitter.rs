@@ -4,7 +4,7 @@ use arvak_ir::{
     Circuit, GateKind, Instruction, InstructionKind, ParameterExpression, StandardGate,
 };
 
-use crate::error::ParseResult;
+use crate::error::{ParseError, ParseResult};
 
 /// Emit a circuit as QASM3 source code.
 pub fn emit(circuit: &Circuit) -> ParseResult<String> {
@@ -63,6 +63,13 @@ impl Emitter {
 
         if num_qubits > 0 || num_clbits > 0 {
             self.writeln("");
+        }
+
+        // Global phase (OpenQASM 3 builtin). QASM 2 has no equivalent; the
+        // phase is unobservable for uncontrolled execution.
+        let phase = circuit.dag().global_phase();
+        if phase != 0.0 {
+            self.writeln(&format!("gphase({});", emit_constant(phase)?));
         }
 
         // Instructions
@@ -158,7 +165,8 @@ impl Emitter {
         match &instruction.kind {
             InstructionKind::Gate(gate) => {
                 let name = self.emit_gate_name(&gate.kind);
-                let params = self.emit_gate_params(&gate.kind);
+                check_unconditioned(gate)?;
+                let params = emit_gate_params(&gate.kind)?;
                 let qubits = self.emit_qubits(&instruction.qubits);
 
                 if params.is_empty() {
@@ -259,67 +267,6 @@ impl Emitter {
                 StandardGate::ECR => "ecr".into(),
             },
             GateKind::Custom(custom) => custom.name.clone(),
-        }
-    }
-
-    fn emit_gate_params(&self, kind: &GateKind) -> String {
-        match kind {
-            GateKind::Standard(std) => {
-                let params = std.parameters();
-                if params.is_empty() {
-                    String::new()
-                } else {
-                    params
-                        .iter()
-                        .map(|p| self.emit_param(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            }
-            GateKind::Custom(custom) => custom
-                .params
-                .iter()
-                .map(|p| self.emit_param(p))
-                .collect::<Vec<_>>()
-                .join(", "),
-        }
-    }
-
-    #[allow(clippy::only_used_in_recursion, clippy::self_only_used_in_recursion)]
-    fn emit_param(&self, param: &ParameterExpression) -> String {
-        match param {
-            ParameterExpression::Constant(v) => {
-                // Check if close to common fractions of pi
-                let pi = std::f64::consts::PI;
-                if (*v - pi).abs() < 1e-10 {
-                    "pi".into()
-                } else if (*v - pi / 2.0).abs() < 1e-10 {
-                    "pi/2".into()
-                } else if (*v - pi / 4.0).abs() < 1e-10 {
-                    "pi/4".into()
-                } else if (*v + pi / 2.0).abs() < 1e-10 {
-                    "-pi/2".into()
-                } else if (*v + pi / 4.0).abs() < 1e-10 {
-                    "-pi/4".into()
-                } else {
-                    format_angle(*v)
-                }
-            }
-            ParameterExpression::Symbol(name) => name.clone(),
-            ParameterExpression::Pi => "pi".into(),
-            ParameterExpression::Neg(e) => format!("-({})", self.emit_param(e)),
-            ParameterExpression::Add(a, b) => {
-                format!("({} + {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Sub(a, b) => {
-                format!("({} - {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Mul(a, b) => {
-                format!("({} * {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Div(a, b) => {
-                format!("({} / {})", self.emit_param(a), self.emit_param(b))
-            }
         }
     }
 
@@ -437,7 +384,8 @@ impl Qasm2Emitter {
         match &instruction.kind {
             InstructionKind::Gate(gate) => {
                 let name = self.emit_gate_name(&gate.kind);
-                let params = self.emit_gate_params(&gate.kind);
+                check_unconditioned(gate)?;
+                let params = emit_gate_params(&gate.kind)?;
                 let qubits = self.emit_qubits(&instruction.qubits);
 
                 if params.is_empty() {
@@ -538,67 +486,6 @@ impl Qasm2Emitter {
         }
     }
 
-    fn emit_gate_params(&self, kind: &GateKind) -> String {
-        // Reuse the same parameter emission logic as QASM3.
-        match kind {
-            GateKind::Standard(std) => {
-                let params = std.parameters();
-                if params.is_empty() {
-                    String::new()
-                } else {
-                    params
-                        .iter()
-                        .map(|p| self.emit_param(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            }
-            GateKind::Custom(custom) => custom
-                .params
-                .iter()
-                .map(|p| self.emit_param(p))
-                .collect::<Vec<_>>()
-                .join(", "),
-        }
-    }
-
-    #[allow(clippy::only_used_in_recursion, clippy::self_only_used_in_recursion)]
-    fn emit_param(&self, param: &ParameterExpression) -> String {
-        match param {
-            ParameterExpression::Constant(v) => {
-                let pi = std::f64::consts::PI;
-                if (*v - pi).abs() < 1e-10 {
-                    "pi".into()
-                } else if (*v - pi / 2.0).abs() < 1e-10 {
-                    "pi/2".into()
-                } else if (*v - pi / 4.0).abs() < 1e-10 {
-                    "pi/4".into()
-                } else if (*v + pi / 2.0).abs() < 1e-10 {
-                    "-pi/2".into()
-                } else if (*v + pi / 4.0).abs() < 1e-10 {
-                    "-pi/4".into()
-                } else {
-                    format_angle(*v)
-                }
-            }
-            ParameterExpression::Symbol(name) => name.clone(),
-            ParameterExpression::Pi => "pi".into(),
-            ParameterExpression::Neg(e) => format!("-({})", self.emit_param(e)),
-            ParameterExpression::Add(a, b) => {
-                format!("({} + {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Sub(a, b) => {
-                format!("({} - {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Mul(a, b) => {
-                format!("({} * {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Div(a, b) => {
-                format!("({} / {})", self.emit_param(a), self.emit_param(b))
-            }
-        }
-    }
-
     fn emit_qubits(&self, qubits: &[arvak_ir::QubitId]) -> String {
         qubits
             .iter()
@@ -611,6 +498,81 @@ impl Qasm2Emitter {
         self.output.push_str(line);
         self.output.push('\n');
     }
+}
+
+/// Reject a classically-conditioned gate instead of silently emitting it
+/// unconditionally. (`CircuitDag::apply` already refuses such gates; this
+/// guards instructions mutated in place.)
+fn check_unconditioned(gate: &arvak_ir::Gate) -> ParseResult<()> {
+    match &gate.condition {
+        Some(cond) => Err(ParseError::Generic(format!(
+            "cannot emit classically-conditioned gate '{}' ({} == {})",
+            gate.name(),
+            cond.register,
+            cond.value
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn emit_gate_params(kind: &GateKind) -> ParseResult<String> {
+    let params: Vec<&ParameterExpression> = match kind {
+        GateKind::Standard(std) => std.parameters(),
+        GateKind::Custom(custom) => custom.params.iter().collect(),
+    };
+    Ok(params
+        .into_iter()
+        .map(emit_param)
+        .collect::<ParseResult<Vec<_>>>()?
+        .join(", "))
+}
+
+/// Emit a parameter expression.
+///
+/// Expressions without symbols are folded to a single literal, so that
+/// emit → parse → emit is a fixed point (the parser stores `-0.5` as
+/// `Neg(0.5)`, and compiler passes build `θ / 2` trees) and the value is
+/// written exactly once. Values within 1e-10 of ±π, ±π/2, ±π/4 are written
+/// symbolically. Non-finite values have no QASM spelling and are rejected.
+fn emit_param(param: &ParameterExpression) -> ParseResult<String> {
+    if let Some(v) = param.as_f64() {
+        return emit_constant(v);
+    }
+    Ok(match param {
+        ParameterExpression::Symbol(name) => name.clone(),
+        ParameterExpression::Neg(e) => format!("-({})", emit_param(e)?),
+        ParameterExpression::Add(a, b) => format!("({} + {})", emit_param(a)?, emit_param(b)?),
+        ParameterExpression::Sub(a, b) => format!("({} - {})", emit_param(a)?, emit_param(b)?),
+        ParameterExpression::Mul(a, b) => format!("({} * {})", emit_param(a)?, emit_param(b)?),
+        ParameterExpression::Div(a, b) => format!("({} / {})", emit_param(a)?, emit_param(b)?),
+        // Constant/Pi always evaluate; a division by zero lands here.
+        ParameterExpression::Constant(_) | ParameterExpression::Pi => {
+            return Err(ParseError::Generic(format!(
+                "parameter expression {param:?} has no finite value"
+            )));
+        }
+    })
+}
+
+fn emit_constant(v: f64) -> ParseResult<String> {
+    if !v.is_finite() {
+        return Err(ParseError::Generic(format!(
+            "non-finite gate parameter {v} cannot be written as OpenQASM"
+        )));
+    }
+    let pi = std::f64::consts::PI;
+    let snapped = [
+        (pi, "pi"),
+        (pi / 2.0, "pi/2"),
+        (pi / 4.0, "pi/4"),
+        (-pi, "-pi"),
+        (-pi / 2.0, "-pi/2"),
+        (-pi / 4.0, "-pi/4"),
+    ]
+    .iter()
+    .find(|(target, _)| (v - target).abs() < 1e-10)
+    .map(|(_, text)| (*text).to_string());
+    Ok(snapped.unwrap_or_else(|| format_angle(v)))
 }
 
 /// Format an angle so that parsing it back yields the identical `f64`.

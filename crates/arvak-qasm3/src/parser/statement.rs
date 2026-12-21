@@ -243,6 +243,23 @@ impl Parser {
     fn parse_identifier_statement(&mut self) -> ParseResult<Statement> {
         let name = self.parse_identifier()?;
 
+        // OpenQASM 2 register declarations: `qreg q[n];` / `creg c[n];`.
+        if (name == "qreg" || name == "creg") && matches!(self.peek(), Some(Token::Identifier(_))) {
+            let reg = self.parse_identifier()?;
+            self.expect(Token::LBracket)?;
+            let size = self.parse_int_literal()?;
+            self.expect(Token::RBracket)?;
+            self.expect(Token::Semicolon)?;
+            let size = Some(u32::try_from(size).map_err(|_| {
+                ParseError::Generic(format!("Register size {size} exceeds maximum"))
+            })?);
+            return Ok(if name == "qreg" {
+                Statement::QubitDecl { name: reg, size }
+            } else {
+                Statement::BitDecl { name: reg, size }
+            });
+        }
+
         // Check for assignment: c = measure q; or c[0] = expr;
         if self.check(&Token::Eq) || self.check(&Token::LBracket) {
             return self.parse_assignment(name);

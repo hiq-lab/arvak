@@ -582,6 +582,7 @@ version = "2.2.1"
 dependencies = [
  "arvak-ir",
  "logos",
+ "num-complex",
  "proptest",
  "rustc-hash",
  "serde",
