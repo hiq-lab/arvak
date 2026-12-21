@@ -396,15 +396,18 @@ _QISKIT_GATE_FOR_ARVAK = {
 
 
 def _build_target(num_qubits: int, basis_gates: list[str],
-                  coupling_map: Optional[list[list[int]]]):
+                  coupling_map: Optional[list[list[int]]],
+                  dynamic_circuits: bool = False):
     """Build a ``qiskit.transpiler.Target`` from Arvak backend metadata.
 
     Without a coupling map every gate is global (all-to-all). With one,
     1q gates are added on every qubit and 2q gates on both directions of
     every edge; 3q gates are left out because they cannot be placed on a
-    sparse device without decomposition.
+    sparse device without decomposition. ``if_else`` is added when the
+    backend advertises the ``dynamic_circuits`` feature, so Qiskit's
+    transpiler accepts feed-forward circuits for it.
     """
-    from qiskit.circuit import Delay, Measure, Parameter, Reset
+    from qiskit.circuit import Delay, IfElseOp, Measure, Parameter, Reset
     from qiskit.circuit import library as lib
     from qiskit.transpiler import Target
 
@@ -447,7 +450,17 @@ def _build_target(num_qubits: int, basis_gates: list[str],
             Delay(Parameter('t')), {(q,): None for q in range(num_qubits)},
             name='delay',
         )
+    if dynamic_circuits:
+        target.add_instruction(IfElseOp, name='if_else')
     return target
+
+
+def _has_dynamic_circuits(native) -> bool:
+    """True if the native backend advertises classical feed-forward."""
+    try:
+        return 'dynamic_circuits' in native.capabilities().features
+    except Exception:  # noqa: BLE001 - capabilities unavailable: be conservative
+        return False
 
 
 def _arvak_version() -> str:
@@ -514,10 +527,12 @@ class ArvakBackend:
         Built from :attr:`basis_gates` and :attr:`coupling_map`, so
         ``qiskit.transpile(qc, backend=arvak_backend)`` and
         ``generate_preset_pass_manager(backend=arvak_backend)`` work.
+        It contains ``if_else`` when the backend supports dynamic circuits.
         """
         if self._target is None:
             self._target = _build_target(
                 self.num_qubits, self.basis_gates, self.coupling_map,
+                dynamic_circuits=_has_dynamic_circuits(self._native),
             )
         return self._target
 

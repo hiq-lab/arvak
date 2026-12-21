@@ -17,6 +17,15 @@ Qiskit -> Arvak
 Arvak -> Qiskit
     Arvak emits QASM3 with ``gate`` definitions for its non-``stdgates.inc``
     gates and Qiskit's importer reads them back.
+
+Classical feed-forward
+    ``if_test`` / ``IfElseOp`` converts in both directions: conditions on a
+    clbit, on a register (``(creg, value)`` or ``expr.equal(creg, value)``),
+    ``expr.logic_not(bit)``, ``!=``, else branches and nested blocks. Other
+    control flow (``while_loop``, ``for_loop``, ``switch_case``, ``box``),
+    classical variables / ``store`` and conditions outside that subset
+    (``&&``, ``||``, comparisons, bitwise arithmetic) raise
+    :class:`QiskitConversionError` naming the construct.
 """
 
 from __future__ import annotations
@@ -80,6 +89,9 @@ _ARVAK_EMITTED_DEFS = {
 
 _CONTROL_FLOW = frozenset({"if_else", "while_loop", "for_loop", "switch_case", "box"})
 
+#: Control flow Arvak's IR cannot express (only ``if_else`` is supported).
+_UNSUPPORTED_CONTROL_FLOW = _CONTROL_FLOW - {"if_else"}
+
 
 def _import_qiskit_qasm3():
     try:
@@ -104,6 +116,139 @@ def _unsupported_ops(circuit) -> set[str]:
         elif op.name not in native:
             missing.add(op.name)
     return missing
+
+
+def _check_control_flow(circuit) -> None:
+    """Reject classical constructs Arvak cannot represent, naming them.
+
+    Runs before lowering and export so the error names the construct
+    instead of coming from deep inside Qiskit's exporter or Arvak's parser.
+    Conditions of ``if_else`` blocks are validated by Arvak's parser, which
+    names the offending expression (e.g. ``c[0] && c[1]``).
+    """
+    num_vars = getattr(circuit, "num_vars", 0) + getattr(circuit, "num_stretches", 0)
+    if num_vars:
+        raise QiskitConversionError(
+            f"Unsupported classical construct in circuit '{circuit.name}': "
+            "classical variables (expr.Var / store) have no Arvak equivalent; "
+            "only if/else on clbits and registers is supported."
+        )
+    for inst in circuit.data:
+        op = inst.operation
+        if op.name in _UNSUPPORTED_CONTROL_FLOW:
+            raise QiskitConversionError(
+                f"Unsupported control flow '{op.name}' in circuit "
+                f"'{circuit.name}': Arvak supports classical if/else "
+                "feed-forward (if_test) only."
+            )
+        if op.name == "store":
+            raise QiskitConversionError(
+                f"Unsupported classical construct 'store' in circuit "
+                f"'{circuit.name}': Arvak has no classical assignment."
+            )
+        if op.name == "if_else":
+            for block in op.blocks:
+                if block is not None:
+                    _check_control_flow(block)
+
+
+def _has_overlapping_cregs(circuit) -> bool:
+    seen: set = set()
+    for reg in circuit.cregs:
+        for bit in reg:
+            if bit in seen:
+                return True
+            seen.add(bit)
+    return False
+
+
+def _register_condition(cond):
+    """``(register, value)`` if ``cond`` compares a whole register, else None."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr
+
+    if isinstance(cond, tuple):
+        target, value = cond
+        if isinstance(target, ClassicalRegister):
+            return target, int(value), False
+        return None
+
+    def strip(e):
+        while isinstance(e, expr.Cast):
+            e = e.operand
+        return e
+
+    if isinstance(cond, expr.Binary) and cond.op in (expr.Binary.Op.EQUAL,
+                                                       expr.Binary.Op.NOT_EQUAL):
+        left, right = strip(cond.left), strip(cond.right)
+        if isinstance(right, expr.Var) and isinstance(left, expr.Value):
+            left, right = right, left
+        if (isinstance(left, expr.Var) and isinstance(left.var, ClassicalRegister)
+                and isinstance(right, expr.Value)):
+            return left.var, int(right.value), cond.op == expr.Binary.Op.NOT_EQUAL
+    return None
+
+
+def _without_overlapping_registers(circuit):
+    """Copy of ``circuit`` with loose clbits instead of overlapping registers.
+
+    Qiskit's OpenQASM 3 exporter cannot write overlapping classical
+    registers (they arise e.g. when ``arvak_to_qiskit`` imports a condition
+    on a slice ``c[1:2]``, which Qiskit models as a second register over
+    the same bits). The copy keeps qubits and clbits in order but drops
+    every classical register; each condition on a whole register becomes a
+    chain of nested single-bit conditions, which reads the same bits before
+    either body runs and is therefore equivalent (else bodies are repeated
+    on every mismatching path).
+    """
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import IfElseOp
+
+    def rebuild(circ, qubits, clbits):
+        out = QuantumCircuit(list(qubits), list(clbits))
+        out.global_phase = circ.global_phase
+        qmap = dict(zip(circ.qubits, qubits))
+        cmap = dict(zip(circ.clbits, clbits))
+        for inst in circ.data:
+            op = inst.operation
+            qargs = [qmap[q] for q in inst.qubits]
+            cargs = [cmap[c] for c in inst.clbits]
+            if op.name != "if_else":
+                out.append(op, qargs, cargs, copy=False)
+                continue
+            bodies = [None if b is None else rebuild(b, qargs, cargs) for b in op.blocks]
+            true_body = bodies[0]
+            false_body = bodies[1] if len(bodies) > 1 else None
+            reg = _register_condition(op.condition)
+            if reg is None:
+                out.append(IfElseOp(op.condition, true_body, false_body), qargs, cargs)
+                continue
+            register, value, negated = reg
+            if negated:
+                true_body, false_body = false_body, true_body
+            empty = QuantumCircuit(list(qargs), list(cargs))
+            out.append(_bit_chain(register, value, true_body or empty, false_body,
+                                  qargs, cargs), qargs, cargs)
+        return out
+
+    return rebuild(circuit, circuit.qubits, circuit.clbits)
+
+
+def _bit_chain(register, value, true_body, false_body, qargs, cargs):
+    """Nested ``IfElseOp`` testing every bit of ``register == value``."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import IfElseOp
+
+    op = None
+    body = true_body
+    for i in reversed(range(len(register))):
+        bit = register[i]
+        op = IfElseOp((bit, (value >> i) & 1), body,
+                      None if false_body is None else false_body.copy())
+        if i:
+            body = QuantumCircuit(list(qargs), list(cargs))
+            body.append(op, list(qargs), list(cargs))
+    return op
 
 
 #: Recursion bound when inlining user gate definitions.
@@ -231,6 +376,9 @@ def prepare_for_arvak(circuit: QuantumCircuit) -> QuantumCircuit:
             "Arvak circuits are numeric; bind them first with "
             "circuit.assign_parameters({...})."
         )
+    _check_control_flow(circuit)
+    if _has_overlapping_cregs(circuit):
+        circuit = _without_overlapping_registers(circuit)
     standard = _standard_gate_map()
     if _contains_impostor(circuit, standard):
         circuit = _inline_user_gates(circuit, standard)
@@ -281,7 +429,12 @@ def qiskit_to_arvak(circuit: QuantumCircuit) -> arvak.Circuit:
 
     Classical registers are flattened into a single register ``c`` in
     declaration order, so clbit ``i`` of the Qiskit circuit is clbit ``i``
-    of the Arvak circuit. Register names are not preserved.
+    of the Arvak circuit. Register names are not preserved; a condition on
+    a Qiskit register becomes a register condition on the same clbits.
+
+    ``if_test`` / ``IfElseOp`` blocks (clbit or register conditions,
+    ``logic_not``, ``!=``, else branches, nesting, measurements inside
+    bodies) become Arvak if/else blocks.
 
     Args:
         circuit: Qiskit QuantumCircuit instance
@@ -292,7 +445,9 @@ def qiskit_to_arvak(circuit: QuantumCircuit) -> arvak.Circuit:
     Raises:
         ImportError: If qiskit is not installed
         QiskitConversionError: If the circuit cannot be converted (unbound
-            parameters, classical control flow, unsupported delay units...).
+            parameters, loops / switch / box, classical variables,
+            conditions outside the supported subset, unsupported delay
+            units...).
             Subclass of ``ValueError`` and ``RuntimeError``.
 
     Example:
@@ -360,11 +515,18 @@ def arvak_to_qiskit(circuit: arvak.Circuit) -> QuantumCircuit:
 
 
 def _restore_standard_gates(qc):
-    """Replace opaque imports of Arvak's gate definitions by Qiskit gates."""
+    """Replace opaque imports of Arvak's gate definitions by Qiskit gates.
+
+    Recurses into the blocks of ``if_else`` operations.
+    """
     from qiskit.circuit import library as lib
 
     for i, inst in enumerate(qc.data):
         op = inst.operation
+        if op.name in _CONTROL_FLOW:
+            blocks = [_restore_standard_gates(b) for b in op.blocks]
+            qc.data[i] = inst.replace(operation=op.replace_blocks(blocks))
+            continue
         spec = _ARVAK_EMITTED_DEFS.get(op.name)
         if spec is None:
             continue
