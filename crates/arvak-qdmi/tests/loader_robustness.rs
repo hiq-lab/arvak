@@ -2,6 +2,20 @@
 //! Robustness tests for the QDMI loader against the mock devices: ABI
 //! fallback, error paths and invalid input, FFI buffer negotiation, duration
 //! units, and concurrent use from many threads.
+//!
+//! AddressSanitizer (stable Rust, macOS shown; use `LD_PRELOAD` on Linux):
+//! instrument the C side and interpose the ASan runtime, whose malloc then
+//! also guards every Rust buffer handed across the FFI boundary.
+//!
+//! ```bash
+//! MOCK_QDMI_CFLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+//!   cargo test -p arvak-qdmi --no-run
+//! DYLD_INSERT_LIBRARIES=$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib) \
+//!   ASAN_OPTIONS=detect_leaks=0 target/debug/deps/loader_robustness-<hash>
+//! ```
+//!
+//! The same works for `ddsim_integration` / `ddsim_e2e` with a DDSIM device
+//! built with `-DCMAKE_CXX_FLAGS=-fsanitize=address`.
 
 use std::path::Path;
 use std::sync::Arc;
