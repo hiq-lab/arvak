@@ -108,13 +108,14 @@ if _integration.is_available():
 
     # Expose public API at package level
     from .backend import ArvakDevice, create_device
-    from .converter import pennylane_to_arvak, arvak_to_pennylane
+    from .converter import pennylane_to_arvak, arvak_to_pennylane, arvak_to_qfunc
 
     __all__ = [
         'ArvakDevice',
         'create_device',
         'pennylane_to_arvak',
         'arvak_to_pennylane',
+        'arvak_to_qfunc',
         'PennyLaneIntegration'
     ]
 else:

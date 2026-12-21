@@ -11,8 +11,9 @@ on top of Arvak's native HAL backends. QNodes attach directly::
         qml.CNOT(wires=[0, 1])
         return qml.expval(qml.PauliZ(0))
 
-Execution is sampling-based: circuits are serialized to OpenQASM (with
-diagonalizing rotations for non-Z-basis observables), run on the selected
+Execution is sampling-based: circuits are decomposed to Arvak's native
+gate set and serialized to OpenQASM 3 (with diagonalizing rotations for
+non-Z-basis observables), run on the selected
 Arvak backend via ``arvak.backend_for(name)``, and all measurement
 statistics (expval / var / probs / counts / sample) are computed from the
 returned counts by PennyLane's ``measurements_from_counts`` machinery.
@@ -28,6 +29,7 @@ like the Qiskit and Qrisp integrations.
 
 from __future__ import annotations
 
+import numbers
 from typing import Optional
 
 import pennylane as qml
@@ -35,9 +37,19 @@ from pennylane.devices import Device, ExecutionConfig
 from pennylane.devices.preprocess import (
     measurements_from_counts,
     validate_device_wires,
+    validate_measurements,
 )
-from pennylane.transforms import split_non_commuting
+from pennylane.measurements import (
+    CountsMP,
+    ExpectationMP,
+    ProbabilityMP,
+    SampleMP,
+    VarianceMP,
+)
+from pennylane.transforms import broadcast_expand, split_non_commuting
 from pennylane.transforms.core import TransformProgram
+
+from ._qasm3 import EXECUTION_EXCLUDED, decompose_to_native, tape_to_qasm3
 
 # Shots used when neither the tape nor the device specifies a count.
 # This is a sampling device — there is no analytic mode; "no shots"
@@ -61,6 +73,55 @@ def _ensure_shots(tape, default_shots: int = DEFAULT_SHOTS):
         return results[0]
 
     return [tape], null_postprocessing
+
+
+@qml.transform
+def _fill_measurement_wires(tape):
+    """Give wire-less measurements (``qml.probs()``, ``qml.counts()``) the
+    tape's wires. ``validate_device_wires`` only does this when the device
+    has fixed wires; ``measurements_from_counts`` requires it always."""
+    if all(m.obs is not None or len(m.wires) for m in tape.measurements):
+        return [tape], lambda results: results[0]
+    new_mps = [
+        m if (m.obs is not None or len(m.wires)) else type(m)(wires=tape.wires, **(
+            {"all_outcomes": m.all_outcomes} if isinstance(m, CountsMP) else {}))
+        for m in tape.measurements
+    ]
+    return [tape.copy(measurements=new_mps)], lambda results: results[0]
+
+
+@qml.transform
+def _diagonalize_non_pauli(tape):
+    """Rotate non-Pauli observables (``Hermitian``, …) into the Z basis.
+
+    Works around a PennyLane bug: ``measurements_from_counts`` relies on
+    ``diagonalize_measurements``, which leaves observables without a Pauli
+    representation untouched, then evaluates their eigenvalues on
+    computational-basis counts — silently returning wrong values. Here each
+    such observable's diagonalizing gates are appended and the measurement
+    is replaced by an eigenvalue-based one on the same wires.
+    Must run after ``split_non_commuting`` (measurements are then
+    qubit-wise commuting).
+    """
+    new_ops, new_mps = list(tape.operations), []
+    for m in tape.measurements:
+        obs = m.obs
+        if obs is None or obs.pauli_rep is not None:
+            new_mps.append(m)
+            continue
+        new_ops.extend(obs.diagonalizing_gates())
+        new_mps.append(type(m)(eigvals=qml.math.asarray(obs.eigvals()), wires=obs.wires))
+    if len(new_ops) == len(tape.operations):
+        return [tape], lambda results: results[0]
+    return [tape.copy(operations=new_ops, measurements=new_mps)], lambda results: results[0]
+
+
+_SAMPLE_MEASUREMENTS = (ExpectationMP, VarianceMP, ProbabilityMP, SampleMP, CountsMP)
+
+
+def _is_supported_measurement(mp) -> bool:
+    """Measurements this sampling device can compute from counts."""
+    return isinstance(mp, _SAMPLE_MEASUREMENTS)
 
 
 class ArvakDevice(Device):
@@ -93,7 +154,13 @@ class ArvakDevice(Device):
         # `shots` is managed here, not by the base class — passing it to
         # Device.__init__ is deprecated since PennyLane 0.45.
         super().__init__(wires=wires)
-        self._default_shots = shots if shots else DEFAULT_SHOTS
+        if shots is not None and (isinstance(shots, bool) or not isinstance(shots, numbers.Integral)
+                                  or shots < 1):
+            raise ValueError(
+                f"shots must be a positive integer or None, got {shots!r}. "
+                f"Use qml.set_shots on the QNode for shot vectors."
+            )
+        self._default_shots = shots if shots is not None else DEFAULT_SHOTS
         self.backend_name = backend
         self._native_backend = None
 
@@ -110,15 +177,42 @@ class ArvakDevice(Device):
         return self._native_backend
 
     def preprocess(self, execution_config: Optional[ExecutionConfig] = None):
-        """Transform program: validate wires, split non-commuting
-        observables (molecular Hamiltonians become multiple executions),
-        and reduce every measurement to counts."""
+        """Transform program applied to every tape before ``execute``.
+
+        1. validate wires against the device wires,
+        2. give analytic tapes the default shot count (sampling device),
+        3. reject measurements that cannot come from samples (``qml.state``),
+        4. defer mid-circuit measurements (Arvak's IR has no classical
+           feed-forward),
+        5. expand parameter broadcasting into separate tapes,
+        6. split non-commuting observables (Hamiltonians → several runs),
+        7. diagonalize and reduce every measurement to one ``counts``
+           (non-Pauli observables are diagonalized here first, see
+           :func:`_diagonalize_non_pauli`),
+        8. decompose to the gate set Arvak's QASM 3 parser accepts
+           (after 7, so diagonalizing gates are decomposed too).
+        """
         config = execution_config or ExecutionConfig()
         program = TransformProgram()
         program.add_transform(validate_device_wires, self.wires, name=self.name)
         program.add_transform(_ensure_shots, default_shots=self._default_shots)
+        program.add_transform(_fill_measurement_wires)
+        program.add_transform(
+            validate_measurements,
+            sample_measurements=_is_supported_measurement,
+            name=self.name,
+        )
+        program.add_transform(
+            qml.defer_measurements,
+            allow_postselect=False,
+            num_wires=len(self.wires) if self.wires is not None else None,
+        )
+        program.add_transform(broadcast_expand)
         program.add_transform(split_non_commuting)
+        program.add_transform(_diagonalize_non_pauli)
         program.add_transform(measurements_from_counts)
+        program.add_transform(decompose_to_native, name=self.name,
+                              exclude=EXECUTION_EXCLUDED)
         return program, config
 
     def execute(self, circuits, execution_config: Optional[ExecutionConfig] = None):
@@ -129,34 +223,42 @@ class ArvakDevice(Device):
         return results[0] if is_single else tuple(results)
 
     def _execute_tape(self, tape):
-        """Run one tape on the native backend and return counts-derived results."""
-        from .._qasm import qasm2_to_qasm3
+        """Run one tape and return counts-derived results.
 
+        A tape with a shot vector is run once per shot partition so each
+        partition gets independent samples.
+        """
+        for m in tape.measurements:
+            if not isinstance(m, CountsMP) or m.obs is not None:
+                raise NotImplementedError(
+                    f"ArvakDevice.execute received measurement {m}; expected "
+                    f"counts on wires only. The preprocess transform program "
+                    f"must run before execute — use this device through a "
+                    f"QNode, or apply `dev.preprocess()[0]` to the tape manually."
+                )
+
+        qasm = tape_to_qasm3(tape, wire_order=tape.wires, measure_all=True)
+
+        if tape.shots.has_partitioned_shots:
+            return tuple(self._run_partition(tape, qasm, s) for s in tape.shots)
         shots = tape.shots.total_shots or self._default_shots
+        return self._run_partition(tape, qasm, shots)
 
-        # rotations=True appends each observable's diagonalizing gates, so
-        # the Z-basis samples below are taken in the correct eigenbasis.
-        qasm2 = qml.to_openqasm(tape, rotations=True, measure_all=True)
-        result = self._native.run(qasm2_to_qasm3(qasm2), shots)
+    def _run_partition(self, tape, qasm: str, shots: int):
+        result = self._native.run(qasm, int(shots))
 
-        # Arvak bitstrings put q[0] rightmost (Qiskit convention);
-        # PennyLane counts keys put the first wire leftmost — reverse.
+        # Arvak bitstrings put c[0] rightmost (HAL contract); c[i] holds
+        # wire tape.wires[i]. PennyLane counts keys put the first wire
+        # leftmost — reverse.
         n = len(tape.wires)
         pl_counts: dict[str, int] = {}
         for bitstring, count in result.counts.items():
             key = bitstring.zfill(n)[::-1][:n]
-            pl_counts[key] = pl_counts.get(key, 0) + count
+            pl_counts[key] = pl_counts.get(key, 0) + int(count)
 
         wire_order = list(tape.wires)
         out = []
         for m in tape.measurements:
-            if not isinstance(m, qml.measurements.CountsMP):
-                raise NotImplementedError(
-                    f"ArvakDevice.execute received measurement {m}; expected "
-                    f"counts only. The preprocess transform program must run "
-                    f"before execute — use this device through a QNode, or "
-                    f"apply `dev.preprocess()[0]` to the tape manually."
-                )
             # Restrict the full-register counts to the measurement's wires.
             m_wires = m.wires if len(m.wires) else tape.wires
             idx = [wire_order.index(w) for w in m_wires]
@@ -164,6 +266,9 @@ class ArvakDevice(Device):
             for key, count in pl_counts.items():
                 k = ''.join(key[i] for i in idx)
                 sub[k] = sub.get(k, 0) + count
+            if m.all_outcomes:
+                for i in range(2 ** len(idx)):
+                    sub.setdefault(format(i, f'0{len(idx)}b'), 0)
             out.append(sub)
 
         return out[0] if len(out) == 1 else tuple(out)
