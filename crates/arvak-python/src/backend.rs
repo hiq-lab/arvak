@@ -76,7 +76,7 @@ fn hal_to_py_err(e: HalError) -> PyErr {
 // ---------------------------------------------------------------------------
 
 /// Backend capabilities (read-only view).
-#[pyclass(name = "Capabilities", module = "arvak", frozen)]
+#[pyclass(name = "Capabilities", module = "arvak", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyCapabilities {
     inner: Arc<Capabilities>,
@@ -163,7 +163,7 @@ impl PyCapabilities {
 // ---------------------------------------------------------------------------
 
 /// Backend availability snapshot.
-#[pyclass(name = "Availability", module = "arvak", frozen)]
+#[pyclass(name = "Availability", module = "arvak", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyAvailability {
     #[pyo3(get)]
@@ -212,7 +212,7 @@ impl PyAvailability {
 /// - `Invalid` — circuit violates backend constraints; `reasons` is non-empty.
 /// - `RequiresTranspilation` — circuit needs compilation first; `details`
 ///   describes what.
-#[pyclass(name = "ValidationResult", module = "arvak", frozen)]
+#[pyclass(name = "ValidationResult", module = "arvak", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyValidationResult {
     #[pyo3(get)]
@@ -276,7 +276,7 @@ impl PyValidationResult {
 
 /// Job status. String values: `"queued"`, `"running"`, `"completed"`,
 /// `"failed"`, `"cancelled"`.
-#[pyclass(name = "JobStatus", module = "arvak", frozen)]
+#[pyclass(name = "JobStatus", module = "arvak", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyJobStatus {
     #[pyo3(get)]
@@ -346,7 +346,7 @@ impl PyJobStatus {
 // ---------------------------------------------------------------------------
 
 /// Result of circuit execution. Counts are accessed via `.counts` (a dict).
-#[pyclass(name = "ExecutionResult", module = "arvak", frozen)]
+#[pyclass(name = "ExecutionResult", module = "arvak", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyExecutionResult {
     inner: Arc<ExecutionResult>,

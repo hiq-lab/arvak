@@ -126,10 +126,6 @@ pub fn run_simulation_seeded(
 
     debug!("Circuit has {} instructions", instructions.len());
 
-    let has_reset = instructions
-        .iter()
-        .any(|inst| matches!(inst.kind, InstructionKind::Reset));
-
     let readout = clbit_readout(&instructions, circuit.num_clbits());
     let key = |sv: &Statevector, outcome: usize| match &readout {
         Some(sources) => clbits_to_bitstring(sources, outcome),
@@ -138,23 +134,44 @@ pub fn run_simulation_seeded(
 
     let mut counts = Counts::new();
 
-    if has_reset {
-        // Mid-circuit reset collapses stochastically: each shot is an
-        // independent trajectory.
+    if needs_trajectories(&instructions) {
+        // Mid-circuit measurement or reset: each shot is an independent
+        // trajectory that collapses at every measurement and records the
+        // classical bit at that moment (later gates on the measured qubit
+        // must not change it).
+        let num_clbits = readout.as_ref().map_or(0, Vec::len);
         for shot in 0..shots {
             let mut sv = Statevector::new(num_qubits);
+            let mut clbits = vec![false; num_clbits];
             for inst in &instructions {
-                sv.apply(inst, &mut rng)?;
+                if matches!(inst.kind, InstructionKind::Measure) {
+                    for (qubit, clbit) in inst.qubits.iter().zip(&inst.clbits) {
+                        let r: f64 = rand::Rng::r#gen(&mut rng);
+                        clbits[clbit.0 as usize] = sv.measure_qubit(qubit.0 as usize, r);
+                    }
+                } else {
+                    sv.apply(inst, &mut rng)?;
+                }
             }
-            let outcome = sv.sample(&mut rng);
-            counts.insert(key(&sv, outcome), 1);
+            let bitstring = if readout.is_some() {
+                clbits
+                    .iter()
+                    .rev()
+                    .map(|&b| if b { '1' } else { '0' })
+                    .collect()
+            } else {
+                let outcome = sv.sample(&mut rng);
+                sv.outcome_to_bitstring(outcome)
+            };
+            counts.insert(bitstring, 1);
 
             if shot > 0 && shot % 1000 == 0 {
                 debug!("Completed {} shots", shot);
             }
         }
     } else {
-        // Deterministic evolution: simulate once, sample the distribution.
+        // Only terminal measurements: simulate once, sample the final
+        // distribution and read each clbit from the qubit measured into it.
         let mut sv = Statevector::new(num_qubits);
         for inst in &instructions {
             sv.apply(inst, &mut rng)?;
@@ -170,12 +187,31 @@ pub fn run_simulation_seeded(
     Ok(ExecutionResult::new(counts, shots).with_execution_time(elapsed.as_millis() as u64))
 }
 
+/// Whether sampling the final state is NOT enough: a reset anywhere, or
+/// any operation (other than another measurement, barrier or delay) on a
+/// qubit after it was measured. Such circuits need per-shot trajectories.
+fn needs_trajectories(instructions: &[Instruction]) -> bool {
+    let mut measured = std::collections::HashSet::new();
+    for inst in instructions {
+        match inst.kind {
+            InstructionKind::Reset => return true,
+            InstructionKind::Measure => measured.extend(inst.qubits.iter().copied()),
+            InstructionKind::Barrier | InstructionKind::Delay { .. } => {}
+            _ => {
+                if inst.qubits.iter().any(|q| measured.contains(q)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// For each classical bit, the qubit last measured into it.
 ///
 /// Returns `None` for circuits without measurements, whose results keep
-/// covering the full qubit register. Measurements are read from the final
-/// state, like before; a qubit acted on after its measurement reports its
-/// final value.
+/// covering the full qubit register. Only used for circuits whose
+/// measurements are all terminal (see [`needs_trajectories`]).
 fn clbit_readout(instructions: &[Instruction], num_clbits: usize) -> Option<Vec<Option<usize>>> {
     let mut sources: Vec<Option<usize>> = vec![None; num_clbits];
     let mut any = false;
@@ -462,6 +498,54 @@ mod tests {
 
         let result = run_simulation_seeded(&circuit, 100, Some(1)).unwrap();
         assert_eq!(result.counts.get("10"), 100);
+    }
+
+    /// Regression: measurement used to be a no-op and clbits were read
+    /// from the FINAL state, so `h; measure; h` always reported 0.
+    #[test]
+    fn test_measurement_result_is_fixed_at_measure_time() {
+        let mut circuit = Circuit::with_size("mid", 1, 1);
+        circuit.h(QubitId(0)).unwrap();
+        circuit.measure(QubitId(0), ClbitId(0)).unwrap();
+        circuit.h(QubitId(0)).unwrap();
+        let result = run_simulation_seeded(&circuit, 4000, Some(3)).unwrap();
+        let ones = result.counts.get("1");
+        assert!(
+            (1700..=2300).contains(&ones),
+            "expected ~50% ones, got {ones}/4000"
+        );
+    }
+
+    /// Regression: `h; measure -> c0; reset; measure -> c1` always gave
+    /// "00" — c0 must be ~50/50 and c1 always 0.
+    #[test]
+    fn test_measure_then_reset_keeps_first_result() {
+        let mut circuit = Circuit::with_size("mr", 1, 2);
+        circuit.h(QubitId(0)).unwrap();
+        circuit.measure(QubitId(0), ClbitId(0)).unwrap();
+        circuit.reset(QubitId(0)).unwrap();
+        circuit.measure(QubitId(0), ClbitId(1)).unwrap();
+        let result = run_simulation_seeded(&circuit, 4000, Some(5)).unwrap();
+        let (c00, c01) = (result.counts.get("00"), result.counts.get("01"));
+        assert_eq!(c00 + c01, 4000, "c1 must always read 0");
+        assert!(
+            (1700..=2300).contains(&c01),
+            "c0 should be ~50% ones, got {c01}"
+        );
+    }
+
+    /// Mid-circuit measurement collapses the state: measuring one half of a
+    /// Bell pair, then rotating the other, gives correlated outcomes.
+    #[test]
+    fn test_mid_circuit_measurement_collapses_entangled_partner() {
+        let mut circuit = Circuit::with_size("collapse", 2, 2);
+        circuit.h(QubitId(0)).unwrap();
+        circuit.cx(QubitId(0), QubitId(1)).unwrap();
+        circuit.measure(QubitId(0), ClbitId(0)).unwrap();
+        circuit.x(QubitId(0)).unwrap(); // must not affect c0
+        circuit.measure(QubitId(1), ClbitId(1)).unwrap();
+        let result = run_simulation_seeded(&circuit, 2000, Some(9)).unwrap();
+        assert_eq!(result.counts.get("00") + result.counts.get("11"), 2000);
     }
 
     #[test]

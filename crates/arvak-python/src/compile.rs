@@ -5,6 +5,30 @@ use pyo3::prelude::*;
 use crate::circuit::PyCircuit;
 use crate::qubits::PyQubitId;
 
+/// Build and run the default pass pipeline, returning the compiled circuit
+/// together with the final property set (layouts).
+fn run_pipeline(
+    circuit: &PyCircuit,
+    coupling_map: Option<PyCouplingMap>,
+    basis_gates: Option<PyBasisGates>,
+    optimization_level: u8,
+) -> PyResult<(arvak_ir::Circuit, arvak_compile::PropertySet)> {
+    let mut props = arvak_compile::PropertySet::new();
+    props.coupling_map = coupling_map.map(|cm| cm.inner);
+    props.basis_gates = basis_gates.map(|bg| bg.inner);
+    let (pm, mut props) = arvak_compile::PassManagerBuilder::new()
+        .with_optimization_level(optimization_level)
+        .with_properties(props)
+        .build();
+    let mut dag = circuit.inner.clone().into_dag();
+
+    pm.run(&mut dag, &mut props).map_err(|e| {
+        pyo3::exceptions::PyRuntimeError::new_err(format!("Compilation failed: {e}"))
+    })?;
+
+    Ok((arvak_ir::Circuit::from_dag(dag), props))
+}
+
 /// Compile a circuit for target hardware.
 ///
 /// Runs Arvak's full compilation pipeline: layout mapping, SWAP routing,
@@ -29,36 +53,42 @@ pub fn compile(
     basis_gates: Option<PyBasisGates>,
     optimization_level: u8,
 ) -> PyResult<PyCircuit> {
-    let mut builder =
-        arvak_compile::PassManagerBuilder::new().with_optimization_level(optimization_level);
+    let (inner, _) = run_pipeline(circuit, coupling_map, basis_gates, optimization_level)?;
+    Ok(PyCircuit { inner })
+}
 
-    match (coupling_map, basis_gates) {
-        (Some(cm), Some(bg)) => {
-            builder = builder.with_target(cm.inner, bg.inner);
-        }
-        (None, Some(bg)) => {
-            let mut props = arvak_compile::PropertySet::new();
-            props.basis_gates = Some(bg.inner);
-            builder = builder.with_properties(props);
-        }
-        (Some(cm), None) => {
-            let mut props = arvak_compile::PropertySet::new();
-            props.coupling_map = Some(cm.inner);
-            builder = builder.with_properties(props);
-        }
-        (None, None) => {}
-    }
-
-    let (pm, mut props) = builder.build();
-    let mut dag = circuit.inner.clone().into_dag();
-
-    pm.run(&mut dag, &mut props).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!("Compilation failed: {e}"))
-    })?;
-
-    Ok(PyCircuit {
-        inner: arvak_ir::Circuit::from_dag(dag),
-    })
+/// Compile a circuit and also return the qubit layouts.
+///
+/// Routing permutes qubits: logical qubit `v` starts on physical qubit
+/// `initial_layout.get_physical(v)` and ends on
+/// `final_layout.get_physical(v)`. Without a coupling map no layout is
+/// applied and both layouts are `None`.
+///
+/// Args:
+///     circuit: An Arvak Circuit to compile.
+///     coupling_map: Target device coupling map (optional).
+///     basis_gates: Target native gate set (optional).
+///     optimization_level: Optimization level 0-3 (default: 1).
+///
+/// Returns:
+///     A tuple ``(compiled_circuit, initial_layout, final_layout)``.
+///
+/// Raises:
+///     RuntimeError: If compilation fails.
+#[pyfunction]
+#[pyo3(signature = (circuit, coupling_map=None, basis_gates=None, optimization_level=1))]
+pub fn compile_with_layout(
+    circuit: &PyCircuit,
+    coupling_map: Option<PyCouplingMap>,
+    basis_gates: Option<PyBasisGates>,
+    optimization_level: u8,
+) -> PyResult<(PyCircuit, Option<PyLayout>, Option<PyLayout>)> {
+    let (inner, props) = run_pipeline(circuit, coupling_map, basis_gates, optimization_level)?;
+    Ok((
+        PyCircuit { inner },
+        props.initial_layout.map(|l| PyLayout { inner: l }),
+        props.layout.map(|l| PyLayout { inner: l }),
+    ))
 }
 
 /// A mapping from logical qubits to physical qubits.
@@ -290,6 +320,22 @@ impl PyBasisGates {
     fn heron() -> Self {
         Self {
             inner: arvak_compile::BasisGates::heron(),
+        }
+    }
+
+    /// Create IBM Eagle basis gates (RZ + SX + X + ECR).
+    #[staticmethod]
+    fn eagle() -> Self {
+        Self {
+            inner: arvak_compile::BasisGates::eagle(),
+        }
+    }
+
+    /// Create neutral-atom basis gates (RZ + RX + RY + CZ).
+    #[staticmethod]
+    fn neutral_atom() -> Self {
+        Self {
+            inner: arvak_compile::BasisGates::neutral_atom(),
         }
     }
 

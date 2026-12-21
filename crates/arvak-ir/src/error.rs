@@ -52,6 +52,25 @@ pub enum IrError {
     #[error("Cannot perform operation on parameterized circuit")]
     ParameterizedCircuit,
 
+    /// Classically-conditioned gates are not supported by the DAG.
+    ///
+    /// The DAG has no dependency edges from a condition's register to the
+    /// gate, and no compiler pass or emitter honours `Gate::condition`, so
+    /// accepting such a gate would silently turn it into an unconditional
+    /// one (or reorder it before the measurement it depends on).
+    #[error(
+        "Gate '{gate_name}' carries a classical condition ({register} == {value}); \
+         classically-conditioned gates are not supported"
+    )]
+    UnsupportedCondition {
+        /// Name of the gate.
+        gate_name: String,
+        /// Condition register.
+        register: String,
+        /// Condition value.
+        value: u64,
+    },
+
     /// Duplicate qubit in operation.
     #[error("Duplicate qubit {qubit:?} in operation{}", format_gate_context(.gate_name))]
     DuplicateQubit {

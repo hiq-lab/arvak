@@ -5,10 +5,17 @@
 //!
 //! # Algorithm
 //!
-//! For each of `num_trials` random computational-basis input states:
+//! For each of `num_trials` seeded pseudo-random *superposition* input
+//! states (dense, complex amplitudes):
 //! 1. Compute the output statevector of the "before" circuit.
-//! 2. Compute the output statevector of the "after" circuit.
-//! 3. Compare them up to global phase.
+//! 2. Compute the output statevector of the "after" circuit (embedded via
+//!    the initial layout, read back via the final layout; ancillas must
+//!    return to |0⟩).
+//! 3. Compare them up to ONE global phase.
+//!
+//! Superposition inputs matter: with computational-basis inputs each trial
+//! has its own free phase, so any diagonal error (a dropped CZ, an Rz with
+//! the wrong sign) is invisible.
 //!
 //! If any trial finds a mismatch, the circuits are not equivalent.
 //! This is a falsification approach: it can prove non-equivalence but
@@ -132,10 +139,10 @@ impl Pass for VerifyCompilation {
         let has_layout = properties.initial_layout.is_some();
 
         for trial in 0..self.num_trials {
-            let virtual_input = trial % (1 << num_virtual);
+            let psi = trial_state(trial, num_virtual);
 
             // Simulate the "before" circuit on virtual qubits.
-            let sv_before = simulate_dag(&self.before, num_virtual, virtual_input)?;
+            let sv_before = simulate_dag(&self.before, num_virtual, psi.clone())?;
 
             let sv_after_virtual = if has_layout {
                 let init_layout = properties.initial_layout.as_ref().unwrap();
@@ -148,26 +155,42 @@ impl Pass for VerifyCompilation {
                             reason: "initial_layout is set but layout is None".into(),
                         })?;
 
-                // Map virtual input to physical input via the initial layout.
-                let physical_input =
-                    permute_virtual_to_physical(virtual_input, init_layout, num_virtual);
+                // Embed the virtual input via the initial layout.
+                let mut physical_input = vec![Complex64::new(0.0, 0.0); 1 << num_physical];
+                for (v_idx, amp) in psi.iter().enumerate() {
+                    physical_input[permute_virtual_to_physical(v_idx, init_layout, num_virtual)] =
+                        *amp;
+                }
 
                 // Simulate the "after" circuit on physical qubits.
                 let sv_after = simulate_dag(dag, num_physical, physical_input)?;
 
                 // Map physical output back to virtual qubit ordering.
-                permute_physical_to_virtual(&sv_after, final_layout, num_virtual)
+                let back = permute_physical_to_virtual(&sv_after, final_layout, num_virtual);
+                let kept: f64 = back.iter().map(Complex64::norm_sqr).sum();
+                if (kept - 1.0).abs() > TOLERANCE {
+                    return Err(CompileError::PassFailed {
+                        name: "VerifyCompilation".into(),
+                        reason: format!(
+                            "compilation changed circuit semantics: {:.3e} of the state \
+                             ends outside the final layout (ancilla not returned to |0⟩ \
+                             or wrong layout) on trial {trial}",
+                            1.0 - kept
+                        ),
+                    });
+                }
+                back
             } else {
                 // No layout: both circuits use the same virtual qubits.
-                simulate_dag(dag, num_virtual, virtual_input)?
+                simulate_dag(dag, num_virtual, psi)?
             };
 
             if !statevectors_equivalent(&sv_before, &sv_after_virtual) {
                 return Err(CompileError::PassFailed {
                     name: "VerifyCompilation".into(),
                     reason: format!(
-                        "compilation changed circuit semantics: mismatch on input \
-                         state |{virtual_input}⟩ (trial {trial})"
+                        "compilation changed circuit semantics: mismatch on \
+                         random input state (trial {trial})"
                     ),
                 });
             }
@@ -230,55 +253,58 @@ fn permute_physical_to_virtual(
 /// Compare two statevectors for equivalence up to global phase.
 ///
 /// Two statevectors |ψ⟩ and |φ⟩ are equivalent if |ψ⟩ = e^{iθ} |φ⟩
-/// for some global phase θ.
+/// for some global phase θ. The phase is taken from the overlap ⟨ψ|φ⟩
+/// (robust for dense states with small amplitudes) and every component
+/// must agree after aligning it.
 fn statevectors_equivalent(a: &[Complex64], b: &[Complex64]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-
-    // Find the first non-zero amplitude to determine the global phase.
-    let mut phase: Option<Complex64> = None;
-
-    for (ai, bi) in a.iter().zip(b.iter()) {
-        let norm_a = ai.norm();
-        let norm_b = bi.norm();
-
-        // Both zero: skip.
-        if norm_a < TOLERANCE && norm_b < TOLERANCE {
-            continue;
-        }
-
-        // One zero, other not: not equivalent.
-        if norm_a < TOLERANCE || norm_b < TOLERANCE {
-            return false;
-        }
-
-        // Compute phase ratio.
-        let ratio = *ai / *bi;
-        if let Some(ref p) = phase {
-            // Check consistency with previously determined phase.
-            if (ratio - *p).norm() > TOLERANCE * 100.0 {
-                return false;
-            }
-        } else {
-            phase = Some(ratio);
-        }
+    let overlap: Complex64 = a.iter().zip(b).map(|(x, y)| x.conj() * y).sum();
+    if overlap.norm() < TOLERANCE {
+        // Orthogonal (or both zero): equivalent only if both vanish.
+        return a.iter().chain(b).all(|x| x.norm() < TOLERANCE);
     }
-
-    true
+    let phase = overlap / overlap.norm();
+    a.iter()
+        .zip(b)
+        .all(|(x, y)| (x * phase - y).norm() < TOLERANCE * 10.0)
 }
 
-/// Simulate a DAG on a computational-basis input state.
+/// Seeded pseudo-random dense input state for `trial` (SplitMix64), so
+/// verification is deterministic but covers relative phases.
+fn trial_state(trial: usize, num_qubits: usize) -> Vec<Complex64> {
+    let mut x = 0x5EED_u64 ^ (trial as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut next = || {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        #[allow(clippy::cast_precision_loss)]
+        let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
+        unit - 0.5
+    };
+    let mut psi: Vec<Complex64> = (0..1usize << num_qubits)
+        .map(|_| Complex64::new(next(), next()))
+        .collect();
+    let norm = psi.iter().map(Complex64::norm_sqr).sum::<f64>().sqrt();
+    for a in &mut psi {
+        *a /= norm;
+    }
+    psi
+}
+
+/// Simulate a DAG on the given input statevector (length `2^num_qubits`).
 ///
 /// Returns the output statevector as a `Vec<Complex64>`.
 fn simulate_dag(
     dag: &CircuitDag,
     num_qubits: usize,
-    input_state: usize,
+    input: Vec<Complex64>,
 ) -> CompileResult<Vec<Complex64>> {
-    let dim = 1 << num_qubits;
-    let mut sv = vec![Complex64::new(0.0, 0.0); dim];
-    sv[input_state % dim] = Complex64::new(1.0, 0.0);
+    debug_assert_eq!(input.len(), 1 << num_qubits);
+    let mut sv = input;
 
     for (_, inst) in dag.topological_ops() {
         match &inst.kind {
@@ -835,6 +861,51 @@ mod tests {
         let mut props = PropertySet::new();
         let result = verifier.run(&mut dag_modified, &mut props);
         assert!(result.is_err(), "should detect non-equivalent circuits");
+    }
+
+    /// Regression: with computational-basis inputs every trial had its own
+    /// free phase, so purely diagonal errors verified as "equivalent".
+    #[test]
+    fn test_diagonal_errors_detected() {
+        // A dropped CZ.
+        let mut original = Circuit::with_size("cz", 2, 0);
+        original.cz(QubitId(0), QubitId(1)).unwrap();
+        original.h(QubitId(0)).unwrap();
+        let verifier = VerifyCompilation::snapshot(original.dag());
+        let mut dropped = Circuit::with_size("cz", 2, 0);
+        dropped.h(QubitId(0)).unwrap();
+        let mut dag = dropped.into_dag();
+        assert!(
+            verifier.run(&mut dag, &mut PropertySet::new()).is_err(),
+            "dropped CZ must be detected"
+        );
+
+        // An Rz with the wrong sign.
+        let mut original = Circuit::with_size("rz", 1, 0);
+        original.rz(0.3, QubitId(0)).unwrap();
+        let verifier = VerifyCompilation::snapshot(original.dag());
+        let mut flipped = Circuit::with_size("rz", 1, 0);
+        flipped.rz(-0.3, QubitId(0)).unwrap();
+        let mut dag = flipped.into_dag();
+        assert!(
+            verifier.run(&mut dag, &mut PropertySet::new()).is_err(),
+            "Rz sign flip must be detected"
+        );
+    }
+
+    /// An ancilla left excited after routing must be reported.
+    #[test]
+    fn test_dirty_ancilla_detected() {
+        use crate::property::{CouplingMap, Layout};
+        let original = Circuit::with_size("a", 1, 0);
+        let verifier = VerifyCompilation::snapshot(original.dag());
+        let mut compiled = Circuit::with_size("a", 2, 0);
+        compiled.x(QubitId(1)).unwrap(); // flips the ancilla on physical 1
+        let mut dag = compiled.into_dag();
+        let mut props = PropertySet::new().with_layout(Layout::trivial(1));
+        props.initial_layout = Some(Layout::trivial(1));
+        props.coupling_map = Some(CouplingMap::linear(2));
+        assert!(verifier.run(&mut dag, &mut props).is_err());
     }
 
     #[test]

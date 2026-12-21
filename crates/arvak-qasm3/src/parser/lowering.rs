@@ -45,11 +45,17 @@ impl Lowerer {
         for stmt in &program.statements {
             match stmt {
                 Statement::QubitDecl { name, size } => {
+                    if self.qregs.contains_key(name) || self.cregs.contains_key(name) {
+                        return Err(ParseError::DuplicateDeclaration(name.clone()));
+                    }
                     let size = size.unwrap_or(1);
                     self.qregs.insert(name.clone(), (self.next_qubit, size));
                     self.next_qubit += size;
                 }
                 Statement::BitDecl { name, size } => {
+                    if self.qregs.contains_key(name) || self.cregs.contains_key(name) {
+                        return Err(ParseError::DuplicateDeclaration(name.clone()));
+                    }
                     let size = size.unwrap_or(1);
                     self.cregs.insert(name.clone(), (self.next_clbit, size));
                     self.next_clbit += size;
@@ -91,6 +97,15 @@ impl Lowerer {
                 } else {
                     c_ids
                 };
+                // `c = measure q;` with mismatched sizes used to measure only
+                // the common prefix (zip truncation) without any error.
+                if q_ids.len() != c_ids.len() {
+                    return Err(ParseError::Generic(format!(
+                        "measure: {} qubit(s) but {} target bit(s)",
+                        q_ids.len(),
+                        c_ids.len()
+                    )));
+                }
 
                 for (q, c) in q_ids.iter().zip(c_ids.iter()) {
                     circuit.measure(*q, *c)?;
@@ -168,9 +183,20 @@ impl Lowerer {
             // `ctrl @ gphase` is a real phase gate, but modifiers are not
             // parsed, so it never reaches this point.
             "gphase" => {
-                if let Some(theta) = params.first().and_then(ParameterExpression::as_f64) {
-                    let dag = circuit.dag_mut();
-                    dag.set_global_phase(dag.global_phase() + theta);
+                match params.first().map(ParameterExpression::as_f64) {
+                    Some(Some(theta)) => {
+                        let dag = circuit.dag_mut();
+                        dag.set_global_phase(dag.global_phase() + theta);
+                    }
+                    // Qrisp's angle-less `gphase q[i];` form is a no-op.
+                    None => {}
+                    // A symbolic phase cannot be stored in the f64 global
+                    // phase; refuse instead of silently dropping it.
+                    Some(None) => {
+                        return Err(ParseError::Generic(
+                            "gphase with a symbolic angle is not supported".into(),
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -269,6 +295,30 @@ impl Lowerer {
                 }
                 Ok(())
             }
+            // OpenQASM 2 (qelib1.inc) aliases.
+            "u1" => {
+                check_param_count("u1", &params, 1)?;
+                for q in qubits {
+                    circuit.p(params[0].clone(), q)?;
+                }
+                Ok(())
+            }
+            "u2" => {
+                // u2(φ, λ) = U(π/2, φ, λ)
+                check_param_count("u2", &params, 2)?;
+                for q in qubits {
+                    circuit.u(
+                        ParameterExpression::Div(
+                            Box::new(ParameterExpression::Pi),
+                            Box::new(ParameterExpression::Constant(2.0)),
+                        ),
+                        params[0].clone(),
+                        params[1].clone(),
+                        q,
+                    )?;
+                }
+                Ok(())
+            }
             "u" | "u3" => {
                 check_param_count("u", &params, 3)?;
                 for q in qubits {
@@ -323,7 +373,7 @@ impl Lowerer {
                 circuit.crz(params[0].clone(), qubits[0], qubits[1])?;
                 Ok(())
             }
-            "cp" | "cphase" => {
+            "cp" | "cphase" | "cu1" => {
                 check_param_count("cp", &params, 1)?;
                 check_qubit_count("cp", &qubits, 2)?;
                 circuit.cp(params[0].clone(), qubits[0], qubits[1])?;

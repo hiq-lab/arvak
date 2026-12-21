@@ -67,6 +67,11 @@ struct TwoQubitGate {
     q1: QubitId,
     /// Index in the gate list.
     index: usize,
+    /// For each operand, the nearest earlier non-routed op (1q gate,
+    /// measure, reset, barrier, ...) on that qubit. The gate may only run
+    /// once these are emitted; since an op is emitted only after every
+    /// earlier op on its wires, that covers the whole wire history.
+    fences: [Option<usize>; 2],
 }
 
 /// Run one direction of the SABRE algorithm.
@@ -112,9 +117,10 @@ fn sabre_pass(
     let mut two_qubit_gates: Vec<TwoQubitGate> = Vec::new();
     let mut gate_index_map: Vec<Option<usize>> = vec![None; num_ops];
 
-    // Barriers are scheduling fences, not routable gates: they never get
-    // SWAPs and are emitted once every earlier op on their qubits is out.
-    let barriers: Vec<usize> = (0..num_ops).filter(|&i| ops[i].is_barrier()).collect();
+    // Non-routed ops (1q gates, measure/reset, barriers) are scheduled
+    // around the routed gates; track the latest one per qubit so each 2q
+    // gate knows which of them must be emitted first.
+    let mut last_unrouted: FxHashMap<QubitId, usize> = FxHashMap::default();
 
     for (i, inst) in ops.iter().enumerate() {
         if inst.qubits.len() == 2 && !inst.is_barrier() {
@@ -123,6 +129,10 @@ fn sabre_pass(
                 q0: inst.qubits[0],
                 q1: inst.qubits[1],
                 index: i,
+                fences: [
+                    last_unrouted.get(&inst.qubits[0]).copied(),
+                    last_unrouted.get(&inst.qubits[1]).copied(),
+                ],
             });
             gate_index_map[i] = Some(tq_idx);
             qubit_gate_list
@@ -133,6 +143,10 @@ fn sabre_pass(
                 .entry(inst.qubits[1])
                 .or_default()
                 .push(tq_idx);
+        } else {
+            for &q in &inst.qubits {
+                last_unrouted.insert(q, i);
+            }
         }
     }
 
@@ -166,8 +180,9 @@ fn sabre_pass(
     // Track which original ops have been emitted.
     let mut emitted_ops = vec![false; num_ops];
 
-    // A gate is ready when it is next on both of its qubits and no
-    // unemitted barrier on those qubits precedes it.
+    // A gate is ready when it is next on both of its qubits and every
+    // earlier non-routed op on those qubits (1q gate, barrier, measure —
+    // which may itself wait on a clbit dependency) has been emitted.
     let is_gate_ready = |tq_idx: usize,
                          qubit_gate_cursor: &FxHashMap<QubitId, usize>,
                          resolved: &[bool],
@@ -181,10 +196,7 @@ fn sabre_pass(
         let cursor_q1 = qubit_gate_cursor.get(&gate.q1).copied().unwrap_or(0);
         let list_q0 = &qubit_gate_list[&gate.q0];
         let list_q1 = &qubit_gate_list[&gate.q1];
-        let fenced = barriers.iter().take_while(|&&b| b < gate.index).any(|&b| {
-            !emitted_ops[b]
-                && (ops[b].qubits.contains(&gate.q0) || ops[b].qubits.contains(&gate.q1))
-        });
+        let fenced = gate.fences.iter().flatten().any(|&j| !emitted_ops[j]);
         !fenced
             && cursor_q0 < list_q0.len()
             && list_q0[cursor_q0] == tq_idx
@@ -208,10 +220,14 @@ fn sabre_pass(
                 continue;
             }
             let inst = &ops[i];
-            let blocked = inst
-                .qubits
-                .iter()
-                .any(|q| (0..i).any(|j| !emitted_ops[j] && ops[j].qubits.contains(q)));
+            // Dependencies run along qubit AND clbit wires: two
+            // measurements on different qubits that write the same clbit
+            // must keep their order (the last write wins).
+            let blocked = (0..i).any(|j| {
+                !emitted_ops[j]
+                    && (inst.qubits.iter().any(|q| ops[j].qubits.contains(q))
+                        || inst.clbits.iter().any(|c| ops[j].clbits.contains(c)))
+            });
             if blocked {
                 continue;
             }
@@ -325,9 +341,17 @@ fn sabre_pass(
             }
         }
 
-        // If the front layer is empty, we're done.
+        // If the front layer is empty, we're done — unless emitting
+        // non-routed ops just released fenced gates.
         if front_layer.is_empty() {
-            break;
+            emit_ready_1q_ops(&mut emitted, &mut emitted_ops, &layout)?;
+            front_layer = (0..two_qubit_gates.len())
+                .filter(|&t| is_gate_ready(t, &qubit_gate_cursor, &resolved, &emitted_ops))
+                .collect();
+            if front_layer.is_empty() {
+                break;
+            }
+            continue;
         }
 
         if progressed {

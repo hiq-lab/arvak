@@ -146,6 +146,12 @@ class BasisGates:
     @staticmethod
     def ibm() -> BasisGates: ...
     @staticmethod
+    def heron() -> BasisGates: ...
+    @staticmethod
+    def eagle() -> BasisGates: ...
+    @staticmethod
+    def neutral_atom() -> BasisGates: ...
+    @staticmethod
     def universal() -> BasisGates: ...
     def __repr__(self) -> str: ...
 
@@ -170,4 +176,22 @@ def from_qasm(qasm: str) -> Circuit:
 
 def to_qasm(circuit: Circuit) -> str:
     """Emit a Circuit as an OpenQASM 3 string."""
+    ...
+
+def compile(
+    circuit: Circuit,
+    coupling_map: Optional[CouplingMap] = None,
+    basis_gates: Optional[BasisGates] = None,
+    optimization_level: int = 1,
+) -> Circuit:
+    """Compile a circuit for target hardware (layout, routing, translation, optimization)."""
+    ...
+
+def compile_with_layout(
+    circuit: Circuit,
+    coupling_map: Optional[CouplingMap] = None,
+    basis_gates: Optional[BasisGates] = None,
+    optimization_level: int = 1,
+) -> tuple[Circuit, Optional[Layout], Optional[Layout]]:
+    """Compile and return ``(circuit, initial_layout, final_layout)``."""
     ...

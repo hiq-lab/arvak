@@ -74,12 +74,15 @@ impl Statevector {
             GateKind::Standard(std_gate) => {
                 self.apply_standard_gate(std_gate, qubits)?;
             }
-            GateKind::Custom(custom_gate) => {
-                return Err(format!(
-                    "Custom gate '{}' cannot be simulated: matrix multiplication not yet implemented",
-                    custom_gate.name
-                ));
-            }
+            GateKind::Custom(custom_gate) => match &custom_gate.matrix {
+                Some(m) if m.len() == 1 << (2 * qubits.len()) => self.apply_matrix(m, qubits),
+                _ => {
+                    return Err(format!(
+                        "Custom gate '{}' cannot be simulated: it has no unitary matrix",
+                        custom_gate.name
+                    ));
+                }
+            },
         }
         Ok(())
     }
@@ -169,11 +172,64 @@ impl Statevector {
             StandardGate::CCX => self.apply_ccx(qubits[0], qubits[1], qubits[2]),
             StandardGate::CSwap => self.apply_cswap(qubits[0], qubits[1], qubits[2]),
 
-            _ => {
-                return Err(format!("Unhandled gate type in simulation: {:?}", gate));
+            StandardGate::CRx(theta) => {
+                let t = param(theta, "CRx")?;
+                self.apply_matrix(&controlled(rx_matrix(t)), qubits);
             }
+            StandardGate::CRy(theta) => {
+                let t = param(theta, "CRy")?;
+                self.apply_matrix(&controlled(ry_matrix(t)), qubits);
+            }
+            StandardGate::RXX(theta) => {
+                let t = param(theta, "RXX")?;
+                self.apply_matrix(&pauli_pair_rotation(PAULI_X, t), qubits);
+            }
+            StandardGate::RYY(theta) => {
+                let t = param(theta, "RYY")?;
+                self.apply_matrix(&pauli_pair_rotation(PAULI_Y, t), qubits);
+            }
+            StandardGate::RZZ(theta) => {
+                let t = param(theta, "RZZ")?;
+                self.apply_matrix(&pauli_pair_rotation(PAULI_Z, t), qubits);
+            }
+            StandardGate::ECR => self.apply_matrix(&ecr_matrix(), qubits),
         }
         Ok(())
+    }
+
+    /// Apply a dense `2^k x 2^k` row-major matrix to `qubits`
+    /// (`qubits[0]` is the most significant local bit).
+    fn apply_matrix(&mut self, m: &[Complex64], qubits: &[usize]) {
+        let k = qubits.len();
+        let dim = 1usize << k;
+        debug_assert_eq!(m.len(), dim * dim);
+        let mask: usize = qubits.iter().map(|q| 1usize << q).sum();
+        let offsets: Vec<usize> = (0..dim)
+            .map(|local| {
+                qubits
+                    .iter()
+                    .enumerate()
+                    .filter(|(pos, _)| local & (1 << (k - 1 - pos)) != 0)
+                    .map(|(_, q)| 1usize << q)
+                    .sum()
+            })
+            .collect();
+        let mut tmp = vec![Complex64::new(0.0, 0.0); dim];
+        for base in 0..self.amplitudes.len() {
+            if base & mask != 0 {
+                continue;
+            }
+            for (local, slot) in tmp.iter_mut().enumerate() {
+                *slot = self.amplitudes[base | offsets[local]];
+            }
+            for row in 0..dim {
+                let mut acc = Complex64::new(0.0, 0.0);
+                for (col, v) in tmp.iter().enumerate() {
+                    acc += m[row * dim + col] * v;
+                }
+                self.amplitudes[base | offsets[row]] = acc;
+            }
+        }
     }
 
     // =========================================================================
@@ -501,6 +557,36 @@ impl Statevector {
         }
     }
 
+    /// Projectively measure `qubit` in the computational basis.
+    ///
+    /// `r` is a uniform sample in [0, 1) selecting the outcome; the state
+    /// collapses onto that branch and is renormalized. Returns the outcome.
+    pub fn measure_qubit(&mut self, qubit: usize, r: f64) -> bool {
+        let mask = 1 << qubit;
+        let p1: f64 = self
+            .amplitudes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i & mask != 0)
+            .map(|(_, a)| a.norm_sqr())
+            .sum();
+        let outcome_one = r < p1;
+        let p_branch = if outcome_one { p1 } else { 1.0 - p1 };
+        let scale = if p_branch > 1e-300 {
+            1.0 / p_branch.sqrt()
+        } else {
+            1.0
+        };
+        for (i, amp) in self.amplitudes.iter_mut().enumerate() {
+            if (i & mask != 0) == outcome_one {
+                *amp *= scale;
+            } else {
+                *amp = Complex64::new(0.0, 0.0);
+            }
+        }
+        outcome_one
+    }
+
     /// Sample a measurement outcome.
     pub fn sample<R: rand::Rng>(&self, rng: &mut R) -> usize {
         let r: f64 = rng.r#gen();
@@ -552,6 +638,90 @@ impl Statevector {
     pub fn outcome_to_bitstring(&self, outcome: usize) -> String {
         format!("{:0width$b}", outcome, width = self.num_qubits)
     }
+}
+
+fn param(p: &arvak_ir::ParameterExpression, gate: &str) -> Result<f64, String> {
+    p.as_f64()
+        .ok_or_else(|| format!("{gate} gate has unresolved symbolic parameter"))
+}
+
+const PAULI_X: [Complex64; 4] = [
+    Complex64::new(0.0, 0.0),
+    Complex64::new(1.0, 0.0),
+    Complex64::new(1.0, 0.0),
+    Complex64::new(0.0, 0.0),
+];
+const PAULI_Y: [Complex64; 4] = [
+    Complex64::new(0.0, 0.0),
+    Complex64::new(0.0, -1.0),
+    Complex64::new(0.0, 1.0),
+    Complex64::new(0.0, 0.0),
+];
+const PAULI_Z: [Complex64; 4] = [
+    Complex64::new(1.0, 0.0),
+    Complex64::new(0.0, 0.0),
+    Complex64::new(0.0, 0.0),
+    Complex64::new(-1.0, 0.0),
+];
+
+fn rx_matrix(t: f64) -> [Complex64; 4] {
+    let (c, s) = ((t / 2.0).cos(), (t / 2.0).sin());
+    [
+        Complex64::new(c, 0.0),
+        Complex64::new(0.0, -s),
+        Complex64::new(0.0, -s),
+        Complex64::new(c, 0.0),
+    ]
+}
+
+fn ry_matrix(t: f64) -> [Complex64; 4] {
+    let (c, s) = ((t / 2.0).cos(), (t / 2.0).sin());
+    [
+        Complex64::new(c, 0.0),
+        Complex64::new(-s, 0.0),
+        Complex64::new(s, 0.0),
+        Complex64::new(c, 0.0),
+    ]
+}
+
+/// Controlled-`u` with the control as the first (most significant) operand.
+fn controlled(u: [Complex64; 4]) -> Vec<Complex64> {
+    let mut m = vec![Complex64::new(0.0, 0.0); 16];
+    m[0] = Complex64::new(1.0, 0.0);
+    m[5] = Complex64::new(1.0, 0.0);
+    m[10] = u[0];
+    m[11] = u[1];
+    m[14] = u[2];
+    m[15] = u[3];
+    m
+}
+
+/// `exp(-i t/2 P⊗P)`.
+fn pauli_pair_rotation(p: [Complex64; 4], t: f64) -> Vec<Complex64> {
+    let (c, s) = ((t / 2.0).cos(), (t / 2.0).sin());
+    let mut m = vec![Complex64::new(0.0, 0.0); 16];
+    for a in 0..2 {
+        for b in 0..2 {
+            for x in 0..2 {
+                for y in 0..2 {
+                    let row = a * 2 + x;
+                    let col = b * 2 + y;
+                    let pp = p[a * 2 + b] * p[x * 2 + y];
+                    let id = if row == col { c } else { 0.0 };
+                    m[row * 4 + col] = Complex64::new(id, 0.0) + pp * Complex64::new(0.0, -s);
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Qiskit's ECR with operand 0 as the high bit.
+fn ecr_matrix() -> Vec<Complex64> {
+    let r = Complex64::new(std::f64::consts::FRAC_1_SQRT_2, 0.0);
+    let i = Complex64::new(0.0, std::f64::consts::FRAC_1_SQRT_2);
+    let z = Complex64::new(0.0, 0.0);
+    vec![z, z, r, i, z, z, i, r, r, -i, z, z, -i, r, z, z]
 }
 
 #[cfg(test)]

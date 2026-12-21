@@ -38,6 +38,7 @@ from arvak._native import (
     run_sim,
     # Compilation
     compile,
+    compile_with_layout,
     # Native backend bridge (HAL Backend trait via PyO3)
     Backend,
     JobHandle,
@@ -185,6 +186,7 @@ __all__ = [
     "run_sim",
     # Compilation
     "compile",
+    "compile_with_layout",
     # Native backend bridge
     "Backend",
     "JobHandle",
