@@ -597,6 +597,7 @@ impl Default for QdmiBackend {
 /// `GateSet::universal()` if the device doesn't support the Operations
 /// property or returns no operations.
 #[cfg(feature = "system-qdmi")]
+#[allow(unsafe_op_in_unsafe_fn)] // every statement is an FFI call into QDMI
 unsafe fn query_gate_set_from_qdmi(device: *mut ffi::QdmiDevice, _num_qubits: u32) -> GateSet {
     use std::ffi::{c_int, c_void};
 
@@ -702,6 +703,7 @@ unsafe fn query_gate_set_from_qdmi(device: *mut ffi::QdmiDevice, _num_qubits: u3
 /// via `QDMI_SITE_PROPERTY_INDEX`. Falls back to `Topology::full(num_qubits)`
 /// if the property is unsupported or returns no edges.
 #[cfg(feature = "system-qdmi")]
+#[allow(unsafe_op_in_unsafe_fn)] // every statement is an FFI call into QDMI
 unsafe fn query_topology_from_qdmi(device: *mut ffi::QdmiDevice, num_qubits: u32) -> Topology {
     use std::ffi::{c_int, c_void};
 
@@ -759,6 +761,7 @@ unsafe fn query_topology_from_qdmi(device: *mut ffi::QdmiDevice, num_qubits: u32
 
 /// Query the index of a QDMI site via `QDMI_SITE_PROPERTY_INDEX`.
 #[cfg(feature = "system-qdmi")]
+#[allow(unsafe_op_in_unsafe_fn)] // every statement is an FFI call into QDMI
 unsafe fn query_site_index(device: *mut ffi::QdmiDevice, site: *mut ffi::QdmiSite) -> Option<u32> {
     use std::ffi::{c_int, c_void};
 
@@ -1010,29 +1013,50 @@ impl Backend for QdmiBackend {
                     return Err(HalError::Backend("create_job returned null".into()));
                 }
 
-                // 2. Set program format (QASM3)
-                let format = QdmiProgramFormat::Qasm3 as c_int;
-                let status = ffi::QDMI_job_set_parameter(
-                    job,
-                    QdmiJobParameter::ProgramFormat as c_int,
-                    std::mem::size_of::<c_int>(),
-                    &format as *const c_int as *const c_void,
-                );
-                ffi::check_status(status)
-                    .map_err(|s| HalError::Backend(format!("set ProgramFormat failed: {s:?}")))?;
+                // Free the job if any later step fails.
+                let fail = |msg: String| {
+                    ffi::QDMI_job_free(job);
+                    HalError::Backend(msg)
+                };
 
-                // 3. Set program
+                // 2./3. Set the QASM3 program (NUL-terminated text).
                 let c_qasm = CString::new(qasm.as_str())
-                    .map_err(|e| HalError::Backend(format!("Invalid QASM string: {e}")))?;
+                    .map_err(|e| fail(format!("Invalid QASM string: {e}")))?;
                 let qasm_bytes = c_qasm.as_bytes_with_nul();
-                let status = ffi::QDMI_job_set_parameter(
-                    job,
-                    QdmiJobParameter::Program as c_int,
-                    qasm_bytes.len(),
-                    c_qasm.as_ptr() as *const c_void,
-                );
-                ffi::check_status(status)
-                    .map_err(|s| HalError::Backend(format!("set Program failed: {s:?}")))?;
+                let format = QdmiProgramFormat::Qasm3 as c_int;
+                #[cfg(not(feature = "qdmi-client-v1-3"))]
+                {
+                    let sizes = [qasm_bytes.len()];
+                    let programs = [c_qasm.as_ptr().cast::<c_void>()];
+                    let status = ffi::QDMI_job_set_programs(
+                        job,
+                        format,
+                        1,
+                        sizes.as_ptr(),
+                        programs.as_ptr(),
+                    );
+                    ffi::check_status(status)
+                        .map_err(|s| fail(format!("set_programs failed: {s:?}")))?;
+                }
+                #[cfg(feature = "qdmi-client-v1-3")]
+                {
+                    let status = ffi::QDMI_job_set_parameter(
+                        job,
+                        QdmiJobParameter::ProgramFormat as c_int,
+                        std::mem::size_of::<c_int>(),
+                        (&raw const format).cast::<c_void>(),
+                    );
+                    ffi::check_status(status)
+                        .map_err(|s| fail(format!("set ProgramFormat failed: {s:?}")))?;
+                    let status = ffi::QDMI_job_set_parameter(
+                        job,
+                        QdmiJobParameter::Program as c_int,
+                        qasm_bytes.len(),
+                        c_qasm.as_ptr().cast::<c_void>(),
+                    );
+                    ffi::check_status(status)
+                        .map_err(|s| fail(format!("set Program failed: {s:?}")))?;
+                }
 
                 // 4. Set shots (QDMI expects size_t / usize)
                 let shots_val = shots as usize;
@@ -1043,12 +1067,11 @@ impl Backend for QdmiBackend {
                     &shots_val as *const usize as *const c_void,
                 );
                 ffi::check_status(status)
-                    .map_err(|s| HalError::Backend(format!("set ShotsNum failed: {s:?}")))?;
+                    .map_err(|s| fail(format!("set ShotsNum failed: {s:?}")))?;
 
                 // 5. Submit
                 let status = ffi::QDMI_job_submit(job);
-                ffi::check_status(status)
-                    .map_err(|s| HalError::Backend(format!("job_submit failed: {s:?}")))?;
+                ffi::check_status(status).map_err(|s| fail(format!("job_submit failed: {s:?}")))?;
 
                 // Generate a unique ID and store the job handle
                 let job_id = uuid::Uuid::new_v4().to_string();
@@ -1169,7 +1192,7 @@ impl Backend for QdmiBackend {
             unsafe {
                 // First get the size of histogram keys (buffer-query pattern)
                 let mut keys_size: usize = 0;
-                let _status = ffi::QDMI_job_get_results(
+                let _status = ffi::job_get_results_first(
                     job_ptr,
                     QdmiJobResult::HistKeys as c_int,
                     0,
@@ -1183,7 +1206,7 @@ impl Backend for QdmiBackend {
 
                 // Second call: retrieve histogram keys
                 let mut keys_buf = vec![0u8; keys_size];
-                let status = ffi::QDMI_job_get_results(
+                let status = ffi::job_get_results_first(
                     job_ptr,
                     QdmiJobResult::HistKeys as c_int,
                     keys_size,
@@ -1193,19 +1216,14 @@ impl Backend for QdmiBackend {
                 ffi::check_status(status)
                     .map_err(|s| HalError::Backend(format!("get HistKeys failed: {s:?}")))?;
 
-                // Parse keys (null-separated C strings)
-                let keys_str = String::from_utf8_lossy(&keys_buf[..keys_size]);
-                let hist_keys: Vec<String> = keys_str
-                    .split('\0')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect();
+                // Parse keys: one comma-separated string per the QDMI spec.
+                let hist_keys = ffi::split_result_keys(&keys_buf[..keys_size.min(keys_buf.len())]);
 
                 // Get histogram values (buffer-query pattern — two calls required).
                 // QDMI returns size_t (usize) values; read into usize buffer
                 // then convert to u64 for the Arvak Counts type.
                 let mut values_size: usize = 0;
-                let _status = ffi::QDMI_job_get_results(
+                let _status = ffi::job_get_results_first(
                     job_ptr,
                     QdmiJobResult::HistValues as c_int,
                     0,
@@ -1218,7 +1236,7 @@ impl Backend for QdmiBackend {
                 let num_values = values_size / std::mem::size_of::<usize>();
                 let mut hist_values_raw = vec![0usize; num_values];
                 let mut values_size_ret = values_size;
-                let status = ffi::QDMI_job_get_results(
+                let status = ffi::job_get_results_first(
                     job_ptr,
                     QdmiJobResult::HistValues as c_int,
                     values_size,
@@ -1309,6 +1327,9 @@ mod tests {
         assert_eq!(backend.name(), "qdmi");
     }
 
+    // Asserts the built-in mock device; system-qdmi is covered by
+    // tests/system_qdmi_driver.rs.
+    #[cfg(not(feature = "system-qdmi"))]
     #[tokio::test]
     async fn test_qdmi_backend_capabilities() {
         let backend = QdmiBackend::new();
@@ -1326,6 +1347,9 @@ mod tests {
         assert!(avail.is_available);
     }
 
+    // Asserts the built-in mock device; system-qdmi is covered by
+    // tests/system_qdmi_driver.rs.
+    #[cfg(not(feature = "system-qdmi"))]
     #[tokio::test]
     async fn test_qdmi_backend_submit_and_wait() {
         let backend = QdmiBackend::new();
@@ -1349,6 +1373,9 @@ mod tests {
         assert!(!result.counts.is_empty());
     }
 
+    // Asserts the built-in mock device; system-qdmi is covered by
+    // tests/system_qdmi_driver.rs.
+    #[cfg(not(feature = "system-qdmi"))]
     #[tokio::test]
     async fn test_qdmi_backend_cancel() {
         let backend = QdmiBackend::new();
@@ -1384,6 +1411,9 @@ mod tests {
     }
 
     /// Gate set is now built from `MockDevice::operations`, not hardcoded to universal.
+    // Asserts the built-in mock device; system-qdmi is covered by
+    // tests/system_qdmi_driver.rs.
+    #[cfg(not(feature = "system-qdmi"))]
     #[tokio::test]
     async fn test_qdmi_gate_set_from_device_operations() {
         let backend = QdmiBackend::new();
@@ -1416,6 +1446,9 @@ mod tests {
     }
 
     /// Topology is now built from `MockDevice::coupling_map` (linear chain by default).
+    // Asserts the built-in mock device; system-qdmi is covered by
+    // tests/system_qdmi_driver.rs.
+    #[cfg(not(feature = "system-qdmi"))]
     #[tokio::test]
     async fn test_qdmi_topology_from_coupling_map() {
         let backend = QdmiBackend::new();
