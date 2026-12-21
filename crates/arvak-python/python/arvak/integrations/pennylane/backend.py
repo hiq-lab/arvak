@@ -49,6 +49,11 @@ from pennylane.measurements import (
 from pennylane.transforms import broadcast_expand, split_non_commuting
 from pennylane.transforms.core import TransformProgram
 
+try:  # PennyLane >= 0.41
+    from pennylane.exceptions import DeviceError
+except ImportError:  # pragma: no cover - older PennyLane
+    from pennylane import DeviceError
+
 from ._qasm3 import EXECUTION_EXCLUDED, decompose_to_native, needs_deferral, tape_to_qasm3
 
 # Shots used when neither the tape nor the device specifies a count.
@@ -131,20 +136,32 @@ def _mid_circuit_measurements(tape, native: bool = False, num_wires=None):
     On a backend with dynamic circuits (``native``) the tape is passed
     through unchanged and serialized with OpenQASM 3 ``measure`` / ``if``,
     unless a terminal measurement reads a mid-circuit measurement value
-    (``qml.expval(m)``, ``qml.sample(m)``, ...), a measurement is
-    post-selected, or a conditional is not exportable
-    (:func:`needs_deferral`). Those cases, and every backend without
-    dynamic circuits, use ``qml.defer_measurements`` (extra wires).
+    (``qml.expval(m)``, ``qml.sample(m)``, ...) or a conditional is not
+    exportable (:func:`needs_deferral`). Those cases, and every backend
+    without dynamic circuits, use ``qml.defer_measurements`` (extra wires).
+
+    Post-selection (``qml.measure(w, postselect=...)``) is not supported on
+    any backend and raises :class:`~pennylane.exceptions.DeviceError`.
     """
     has_mcm = any(isinstance(op, (qml.ops.MidMeasure, qml.ops.Conditional))
                   for op in tape.operations)
     if not has_mcm:
         return [tape], lambda results: results[0]
+    postselected = sorted(
+        str(w) for op in tape.operations
+        if isinstance(op, qml.ops.MidMeasure) and op.postselect is not None
+        for w in op.wires
+    )
+    if postselected:
+        raise DeviceError(
+            "ArvakDevice does not support post-selected mid-circuit measurements "
+            f"(qml.measure(..., postselect=...) on wire(s) {', '.join(postselected)}). "
+            "Drop postselect and filter the samples, or use default.qubit with "
+            "mcm_method='one-shot'."
+        )
     keep = (
         native
         and all(getattr(m, 'mv', None) is None for m in tape.measurements)
-        and not any(isinstance(op, qml.ops.MidMeasure) and op.postselect is not None
-                    for op in tape.operations)
         and not needs_deferral(tape)
     )
     if keep:

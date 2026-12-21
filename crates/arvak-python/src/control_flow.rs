@@ -228,22 +228,28 @@ fn append_block(
     Ok((node, circuit.dag().num_ops()))
 }
 
-/// Swap a scratch body into `circuit` and return the outer circuit.
-fn open_body(circuit: &Py<PyCircuit>, py: Python<'_>) -> arvak_ir::Circuit {
+/// The outer circuit while a body is open, and the id of the body it is.
+type Outer = (arvak_ir::Circuit, u64);
+
+/// Swap a scratch body (with a fresh scope id) into `circuit` and return the
+/// outer circuit with its scope id.
+fn open_body(circuit: &Py<PyCircuit>, py: Python<'_>) -> Outer {
     let mut c = circuit.borrow_mut(py);
     let scratch = c.inner.empty_like();
     c.open_blocks += 1;
-    std::mem::replace(&mut c.inner, scratch)
+    let fresh = c.next_scope;
+    c.next_scope += 1;
+    let outer_scope = std::mem::replace(&mut c.scope, fresh);
+    (std::mem::replace(&mut c.inner, scratch), outer_scope)
 }
 
-/// Swap the outer circuit back in and return the finished body.
-fn close_body(
-    circuit: &Py<PyCircuit>,
-    py: Python<'_>,
-    outer: arvak_ir::Circuit,
-) -> arvak_ir::Circuit {
+/// Swap the outer circuit (and its scope id) back in and return the finished
+/// body.
+fn close_body(circuit: &Py<PyCircuit>, py: Python<'_>, outer: Outer) -> arvak_ir::Circuit {
+    let (outer, outer_scope) = outer;
     let mut c = circuit.borrow_mut(py);
     c.open_blocks -= 1;
+    c.scope = outer_scope;
     std::mem::replace(&mut c.inner, outer)
 }
 
@@ -253,6 +259,8 @@ struct Pending {
     true_body: Vec<Instruction>,
     node: Option<NodeIndex>,
     ops_after: usize,
+    /// The body (scope id) the one-armed block was appended to.
+    scope: u64,
 }
 
 /// Context manager returned by `Circuit.if_test(condition)`.
@@ -260,7 +268,7 @@ struct Pending {
 pub struct PyIfTest {
     circuit: Py<PyCircuit>,
     condition: Condition,
-    outer: Option<arvak_ir::Circuit>,
+    outer: Option<Outer>,
     else_ctx: Py<PyElse>,
 }
 
@@ -322,12 +330,14 @@ impl PyIfTest {
             &mut c.inner,
             IfElse::new(self.condition.clone(), true_body.clone(), vec![]),
         )?;
+        let scope = c.scope;
         drop(c);
         self.else_ctx.borrow_mut(py).pending = Some(Pending {
             condition: self.condition.clone(),
             true_body,
             node,
             ops_after,
+            scope,
         });
         Ok(false)
     }
@@ -338,7 +348,7 @@ impl PyIfTest {
 pub struct PyElse {
     circuit: Py<PyCircuit>,
     pending: Option<Pending>,
-    outer: Option<arvak_ir::Circuit>,
+    outer: Option<Outer>,
     used: bool,
 }
 
@@ -352,7 +362,7 @@ impl PyElse {
         let pending = self.pending.as_ref().ok_or_else(misplaced)?;
         {
             let mut c = self.circuit.borrow_mut(py);
-            if c.open_blocks > 0 || c.inner.dag().num_ops() != pending.ops_after {
+            if c.scope != pending.scope || c.inner.dag().num_ops() != pending.ops_after {
                 return Err(misplaced());
             }
             if let Some(node) = pending.node {

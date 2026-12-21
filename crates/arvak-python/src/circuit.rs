@@ -49,6 +49,12 @@ pub struct PyCircuit {
     /// Number of `if_test`/`else_` bodies currently open on this circuit
     /// (while > 0, `inner` is a scratch body circuit).
     pub(crate) open_blocks: u32,
+    /// Identifier of the body `inner` currently is (0: the circuit itself).
+    /// Every opened body gets a fresh id, so an `else_` can check that it is
+    /// entered in the same body its `if_test` was appended to.
+    pub(crate) scope: u64,
+    /// Next unused body id.
+    pub(crate) next_scope: u64,
 }
 
 impl PyCircuit {
@@ -57,6 +63,8 @@ impl PyCircuit {
         Self {
             inner,
             open_blocks: 0,
+            scope: 0,
+            next_scope: 1,
         }
     }
 

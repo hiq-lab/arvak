@@ -652,6 +652,106 @@ def test_else_must_directly_follow():
     assert qc.size() == 2
 
 
+def _nested_else_reference(where: str) -> Circuit:
+    """The circuits of the nested-else tests, built with explicit if_else()."""
+    x1 = Circuit("x1", 2, 2)
+    x1.x(1)
+    z1 = Circuit("z1", 2, 2)
+    z1.z(1)
+    inner = Circuit("inner", 2, 2)
+    inner.if_else((0, 0), x1, z1)
+    ref = Circuit("ref", 2, 2)
+    ref.h(0).measure(0, 0)
+    if where == "true":
+        body = Circuit("t", 2, 2)
+        body.x(1)
+        body.if_else((0, 0), x1, z1)
+        ref.if_else((0, 1), body)
+    else:
+        ref.if_else((0, 1), x1, inner)
+    ref.measure(1, 1)
+    return ref
+
+
+def test_else_of_if_test_nested_in_true_body():
+    # Regression: else_ of an if_test inside another block's body used to
+    # raise "else_ must directly follow its if_test block".
+    qc = Circuit("r", 2, 2)
+    qc.h(0).measure(0, 0)
+    with qc.if_test((0, 1)):
+        qc.x(1)
+        with qc.if_test((0, 0)) as inner_else:
+            qc.h(1)
+        with inner_else:
+            qc.z(1)
+    qc.measure(1, 1)
+    (outer,) = qc.if_else_blocks()
+    assert outer.false_body.size() == 0
+    (inner,) = outer.true_body.if_else_blocks()
+    assert inner.condition == Condition.bit(0, False)
+    assert inner.true_body.size() == 1 and inner.false_body.size() == 1
+    text = arvak.to_qasm(qc)
+    assert "if (!c[0]) {\n        h q[1];\n    } else {\n        z q[1];" in text
+    # Inside the true body c[0] == 1, so only z runs and q[1] stays |1>.
+    counts = arvak_counts(qc, 400)
+    assert set(counts) <= {"00", "11"} and sum(counts.values()) == 400
+    assert len(counts) == 2
+    assert arvak.to_qasm(arvak.from_qasm(text)) == text
+
+
+def test_else_of_if_test_nested_in_else_body():
+    qc = Circuit("r", 2, 2)
+    qc.h(0).measure(0, 0)
+    with qc.if_test((0, 1)) as else_:
+        qc.x(1)
+    with else_:
+        with qc.if_test((0, 0)) as inner_else:
+            qc.x(1)
+        with inner_else:
+            qc.z(1)
+    qc.measure(1, 1)
+    assert arvak.to_qasm(qc) == arvak.to_qasm(_nested_else_reference("false"))
+    (outer,) = qc.if_else_blocks()
+    (inner,) = outer.false_body.if_else_blocks()
+    assert inner.true_body.size() == 1 and inner.false_body.size() == 1
+    # Both outer branches leave q[1] in |1>: c[1] is 1 on every shot.
+    counts = arvak_counts(qc, 400)
+    assert set(counts) <= {"10", "11"} and sum(counts.values()) == 400
+    assert len(counts) == 2
+
+
+def test_nested_else_matches_explicit_if_else():
+    qc = Circuit("ref", 2, 2)
+    qc.h(0).measure(0, 0)
+    with qc.if_test((0, 1)):
+        qc.x(1)
+        with qc.if_test((0, 0)) as inner_else:
+            qc.x(1)
+        with inner_else:
+            qc.z(1)
+    qc.measure(1, 1)
+    assert arvak.to_qasm(qc) == arvak.to_qasm(_nested_else_reference("true"))
+
+
+def test_else_in_a_different_body_at_the_same_depth_is_rejected():
+    qc = Circuit("s", 2, 1)
+    with qc.if_test((0, 1)):
+        with qc.if_test((0, 0)) as inner_else:
+            qc.h(1)
+    # A sibling body with an identical one-armed block at the same index:
+    # entering inner_else here must not attach the else to this block.
+    with qc.if_test((0, 0)):
+        with qc.if_test((0, 0)):
+            qc.h(1)
+        with pytest.raises(RuntimeError, match="directly follow"):
+            with inner_else:
+                qc.z(1)
+    first, second = qc.if_else_blocks()
+    (a,) = first.true_body.if_else_blocks()
+    (b,) = second.true_body.if_else_blocks()
+    assert a.false_body.size() == 0 and b.false_body.size() == 0
+
+
 def test_exception_inside_if_test_leaves_circuit_unchanged():
     qc = Circuit("x", 2, 1)
     qc.h(0)

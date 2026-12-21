@@ -21,7 +21,9 @@ Arvak -> Qiskit
 Classical feed-forward
     ``if_test`` / ``IfElseOp`` converts in both directions: conditions on a
     clbit, on a register (``(creg, value)`` or ``expr.equal(creg, value)``),
-    ``expr.logic_not(bit)``, ``!=``, else branches and nested blocks. Other
+    ``expr.logic_not(bit)``, ``!=``, a register used as a bool
+    (``expr.cast(creg, Bool())`` = ``creg != 0``, ``expr.logic_not(creg)`` =
+    ``creg == 0``), else branches and nested blocks. Other
     control flow (``while_loop``, ``for_loop``, ``switch_case``, ``box``),
     classical variables / ``store`` and conditions outside that subset
     (``&&``, ``||``, comparisons, bitwise arithmetic) raise
@@ -187,6 +189,75 @@ def _register_condition(cond):
                 and isinstance(right, expr.Value)):
             return left.var, int(right.value), cond.op == expr.Binary.Op.NOT_EQUAL
     return None
+
+
+def _register_truthiness(cond):
+    """``(register, negated)`` if ``cond`` tests a whole register as a bool.
+
+    Qiskit writes ``expr.cast(reg, Bool())`` (true when any bit is set) and
+    ``expr.logic_not(reg)`` (true when every bit is clear); they are exported
+    as ``bool(reg)`` / ``!reg``, which Arvak's parser does not accept.
+    """
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr, types
+
+    if not isinstance(cond, expr.Expr):
+        return None
+    negated = False
+    while isinstance(cond, expr.Unary) and cond.op == expr.Unary.Op.LOGIC_NOT:
+        negated = not negated
+        cond = cond.operand
+    if (isinstance(cond, expr.Cast) and cond.type.kind is types.Bool
+            and isinstance(cond.operand, expr.Var)
+            and isinstance(cond.operand.var, ClassicalRegister)):
+        return cond.operand.var, negated
+    return None
+
+
+def _has_register_truthiness(circuit) -> bool:
+    for inst in circuit.data:
+        op = inst.operation
+        if op.name not in _CONTROL_FLOW:
+            continue
+        if op.name == "if_else" and _register_truthiness(op.condition) is not None:
+            return True
+        if any(b is not None and _has_register_truthiness(b) for b in op.blocks):
+            return True
+    return False
+
+
+def _rewrite_register_truthiness(circuit):
+    """Copy of ``circuit`` with ``bool(reg)`` / ``!reg`` written as comparisons.
+
+    ``bool(reg)`` becomes ``reg != 0`` and ``!reg`` becomes ``reg == 0``;
+    both are in Arvak's supported condition subset and mean the same thing.
+    """
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.classical import expr
+
+    def rebuild(circ):
+        out = circ.copy_empty_like()
+        for inst in circ.data:
+            op = inst.operation
+            if op.name not in _CONTROL_FLOW:
+                out.append(op, inst.qubits, inst.clbits, copy=False)
+                continue
+            blocks = [None if b is None else rebuild(b) for b in op.blocks]
+            if op.name == "if_else":
+                cond = op.condition
+                truth = _register_truthiness(cond)
+                if truth is not None:
+                    register, negated = truth
+                    cond = (expr.equal(register, 0) if negated
+                            else expr.not_equal(register, 0))
+                op = IfElseOp(cond, blocks[0], blocks[1] if len(blocks) > 1 else None,
+                              label=op.label)
+            else:
+                op = op.replace_blocks(blocks)
+            out.append(op, inst.qubits, inst.clbits, copy=False)
+        return out
+
+    return rebuild(circuit)
 
 
 def _without_overlapping_registers(circuit):
@@ -377,6 +448,8 @@ def prepare_for_arvak(circuit: QuantumCircuit) -> QuantumCircuit:
             "circuit.assign_parameters({...})."
         )
     _check_control_flow(circuit)
+    if _has_register_truthiness(circuit):
+        circuit = _rewrite_register_truthiness(circuit)
     if _has_overlapping_cregs(circuit):
         circuit = _without_overlapping_registers(circuit)
     standard = _standard_gate_map()
@@ -427,10 +500,20 @@ def qiskit_to_arvak(circuit: QuantumCircuit) -> arvak.Circuit:
     2. Export the Qiskit circuit to QASM3
     3. Import QASM3 into Arvak
 
-    Classical registers are flattened into a single register ``c`` in
-    declaration order, so clbit ``i`` of the Qiskit circuit is clbit ``i``
-    of the Arvak circuit. Register names are not preserved; a condition on
-    a Qiskit register becomes a register condition on the same clbits.
+    Classical registers are flattened into a single register ``c``. Register
+    names are not preserved; a condition on a Qiskit register becomes a
+    register condition on the same clbits, so feed-forward semantics never
+    depend on clbit order.
+
+    Clbit order: when every clbit belongs to exactly one register and the
+    registers were added in clbit order (the normal case, including
+    ``QuantumCircuit(n, m)``), clbit ``i`` of the Qiskit circuit is clbit
+    ``i`` of the Arvak circuit; loose bits keep their order too. Otherwise
+    (a register built from existing bits in an order that differs from
+    ``circuit.clbits``) Qiskit's OpenQASM 3 exporter declares the bits in
+    register order and the Arvak
+    clbit indices, and the count keys ``ArvakBackend.run`` returns, follow
+    that order instead of ``circuit.clbits``.
 
     ``if_test`` / ``IfElseOp`` blocks (clbit or register conditions,
     ``logic_not``, ``!=``, else branches, nesting, measurements inside

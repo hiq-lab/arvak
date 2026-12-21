@@ -33,6 +33,7 @@ from qiskit.circuit import Clbit, IfElseOp  # noqa: E402
 from qiskit.circuit import library as lib  # noqa: E402
 from qiskit.circuit.classical import expr, types  # noqa: E402
 from qiskit.quantum_info import Operator, Statevector  # noqa: E402
+from qiskit.transpiler.exceptions import TranspilerError  # noqa: E402
 from qiskit_aer import AerSimulator  # noqa: E402
 
 from arvak.integrations.qiskit import ArvakProvider, arvak_to_qiskit, qiskit_to_arvak  # noqa: E402
@@ -360,6 +361,7 @@ def c_unmeasured_condition_bit():
     return qc
 
 
+
 CASES = {
     f.__name__[2:]: f
     for f in (c_bit, c_bit_false, c_register_else, c_second_register, c_logic_not,
@@ -389,6 +391,88 @@ def test_deterministic_feed_forward_is_exact(name, expected, backend):
     else:
         assert counts == {expected: 500}
 
+
+
+
+def _register_truthiness_circuit(kind: str, prep, as_comparison: bool) -> QuantumCircuit:
+    """``if (bool(m))`` / ``if (!m)`` with an else branch, or the same circuit
+    written with ``m != 0`` / ``m == 0``.
+
+    Qiskit defines ``cast(uint, Bool)`` as "non-zero" and ``logic_not(m)`` as
+    its negation. Qiskit Aer 0.18.4 evaluates both inverted (``bool(m)`` as
+    ``m == 0``) while it gets ``m != 0`` / ``m == 0`` right, so Aer is used
+    as the oracle on the comparison form only; the exact branch-by-branch
+    oracle evaluates the original expression.
+    """
+    m = ClassicalRegister(2, "m")
+    out = ClassicalRegister(1, "o")
+    qc = QuantumCircuit(QuantumRegister(3), m, out)
+    prep(qc, m)
+    if as_comparison:
+        e = expr.not_equal(m, 0) if kind == "bool" else expr.equal(m, 0)
+    else:
+        e = expr.cast(m, types.Bool()) if kind == "bool" else expr.logic_not(m)
+    with qc.if_test(e) as else_:
+        qc.x(2)
+    with else_:
+        qc.ry(0.5, 2)
+    qc.measure(2, out[0])
+    return qc
+
+
+def _prep_none(qc, m):
+    pass
+
+
+def _prep_bit(i):
+    def prep(qc, m):
+        qc.x(i)
+        qc.measure(i, m[i])
+    return prep
+
+
+def _prep_random(qc, m):
+    qc.ry(0.8, 0)
+    qc.ry(1.9, 1)
+    qc.measure([0, 1], m)
+
+
+@pytest.mark.parametrize("kind", ["bool", "not"])
+@pytest.mark.parametrize("prep", [_prep_none, _prep_bit(0), _prep_bit(1), _prep_random],
+                         ids=["m=0", "m=1", "m=2", "random"])
+def test_register_truthiness_conditions(kind, prep, backend):
+    """``expr.cast(reg, Bool())`` and ``expr.logic_not(reg)`` convert and run."""
+    qc = _register_truthiness_circuit(kind, prep, as_comparison=False)
+    ref = _register_truthiness_circuit(kind, prep, as_comparison=True)
+    exact = exact_dist(qc)
+    assert exact_dist(ref) == exact
+    assert_matches_exact(aer_counts(ref), exact, f"{kind}/aer(comparison)", SHOTS)
+    counts = backend.run(qc, shots=SHOTS).result().get_counts()
+    assert_matches_exact(counts, exact, f"{kind}/ArvakBackend", SHOTS)
+    a = qiskit_to_arvak(qc)
+    assert_matches_exact(dict(arvak.run_sim(a, SHOTS)), exact, f"{kind}/run_sim", SHOTS)
+    assert_matches_exact(aer_counts(arvak_to_qiskit(a), seed=12), exact,
+                         f"{kind}/roundtrip-aer", SHOTS)
+    assert arvak.to_qasm(a) == arvak.to_qasm(qiskit_to_arvak(ref))
+
+
+@pytest.mark.parametrize("kind,prep,expect_x", [
+    ("bool", _prep_none, False), ("bool", _prep_bit(0), True), ("bool", _prep_bit(1), True),
+    ("not", _prep_none, True), ("not", _prep_bit(0), False), ("not", _prep_bit(1), False),
+], ids=["bool-m=0", "bool-m=1", "bool-m=2", "not-m=0", "not-m=1", "not-m=2"])
+def test_register_truthiness_is_exact(kind, prep, expect_x, backend):
+    m = ClassicalRegister(2, "m")
+    out = ClassicalRegister(1, "o")
+    qc = QuantumCircuit(QuantumRegister(3), m, out)
+    prep(qc, m)
+    e = expr.cast(m, types.Bool()) if kind == "bool" else expr.logic_not(m)
+    with qc.if_test(e):
+        qc.x(2)
+    qc.measure(2, out[0])
+    (key,) = exact_dist(qc)
+    assert key[0] == str(int(expect_x))
+    want = f"{key[0]} {key[1:]}"
+    assert backend.run(qc, shots=200).result().get_counts() == {want: 200}
 
 def test_multi_register_counts_format(backend):
     """Feed-forward circuits keep Qiskit's space-separated count keys."""
@@ -516,7 +600,7 @@ def test_target_advertises_if_else_for_dynamic_backend(backend):
 def test_target_without_dynamic_circuits_has_no_if_else():
     target = _build_target(2, ["h", "cx", "rz", "sx", "x"], [[0, 1]])
     assert "if_else" not in target.operation_names
-    with pytest.raises(Exception, match="if_else"):
+    with pytest.raises(TranspilerError, match="if_else"):
         transpile(c_bit(), target=target)
 
 

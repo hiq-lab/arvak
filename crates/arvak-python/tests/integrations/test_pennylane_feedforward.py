@@ -225,6 +225,24 @@ def test_device_expval_of_mcm_falls_back_to_deferral():
     assert abs(float(got[1]) - float(ref[1])) < 0.05
 
 
+
+@pytest.mark.parametrize("mcm_method", [None, "deferred"])
+def test_device_postselect_raises_named_error(mcm_method):
+    """Post-selection is rejected with an Arvak error naming it, on every path."""
+    from pennylane.exceptions import DeviceError
+
+    dev = ArvakDevice(wires=3, shots=100)
+
+    def f():
+        qml.PauliX(0)
+        m = qml.measure(0, postselect=1)
+        qml.cond(m, qml.PauliX)(1)
+        return qml.counts(wires=[0, 1, 2])
+
+    kwargs = {} if mcm_method is None else {"mcm_method": mcm_method}
+    with pytest.raises(DeviceError, match=r"ArvakDevice does not support post-selected.*wire\(s\) 0"):
+        qml.qnode(dev, **kwargs)(f)()
+
 def test_device_mcm_method_deferred_forces_deferral(monkeypatch):
     seen = []
     orig = pl_backend.ArvakDevice._execute_tape
