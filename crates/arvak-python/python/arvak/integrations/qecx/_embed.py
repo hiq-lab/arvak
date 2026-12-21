@@ -17,7 +17,7 @@ import arvak
 
 from ._circuits import MemoryCircuit, count_ops
 from ._errors import QecxEmbeddingError, QecxError
-from ._qasm import emit_qasm, parse_qasm
+from ._qasm import emit_qasm, map_op, parse_qasm, walk_ops
 
 __all__ = ["EmbedResult", "placements", "embed", "coupling_edges"]
 
@@ -48,8 +48,8 @@ def _ops_of(circuit):
 
 def _interaction(nq: int, ops) -> dict:
     adj = {q: set() for q in range(nq)}
-    for op in ops:
-        if op.name == "barrier":
+    for op in walk_ops(ops):  # gates inside feed-forward bodies need couplers too
+        if op.name == "barrier" or op.is_block:
             continue
         if len(op.qubits) > 2:
             raise QecxError(f"{op.name} acts on {len(op.qubits)} qubits; decompose it before embedding")
@@ -179,8 +179,8 @@ class EmbedResult:
 
 def _placement_cost(ops, placement, noise) -> float:
     total = 0.0
-    for op in ops:
-        if op.name == "barrier":
+    for op in walk_ops(ops):  # a body may run: score it as if it always does
+        if op.name == "barrier" or op.is_block:
             continue
         qs = tuple(placement[q] for q in op.qubits)
         total += noise.op_error(op.name, qs)
@@ -194,16 +194,19 @@ def _route(circuit, nq_d, edges, optimization_level, basis_gates):
                              basis_gates=basis_gates or arvak.BasisGates.universal(),
                              optimization_level=optimization_level)
     out = parse_qasm(arvak.to_qasm(compiled))
-    before, after = Counter(o.name for o in ops), Counter(o.name for o in out.ops)
-    for kind in ("measure", "reset"):
+    before = Counter(o.name for o in walk_ops(ops))
+    after = Counter(o.name for o in walk_ops(out.ops))
+    for kind in ("measure", "reset", "if_else"):
         if after[kind] != before[kind]:
             raise QecxError(
                 f"routing changed the number of '{kind}' operations ({before[kind]} -> {after[kind]}); "
                 "see hiq-lab/arvak#59. Refusing to return a wrong circuit."
             )
     edge_set = {frozenset(e) for e in edges}
-    for op in out.ops:
-        if len(op.qubits) == 2 and op.name != "barrier" and frozenset(op.qubits) not in edge_set:
+    for op in walk_ops(out.ops):
+        if op.is_block or op.name == "barrier":
+            continue
+        if len(op.qubits) == 2 and frozenset(op.qubits) not in edge_set:
             raise QecxError(f"routed circuit has {op.name} on non-coupled qubits {op.qubits}")
     return out
 
@@ -245,7 +248,7 @@ def embed(circuit, coupling_map, *, noise=None, max_candidates: int = 64,
             best = found[0]
         memory = circuit.remap(best, nq_d) if isinstance(circuit, MemoryCircuit) else None
         placed_ops = memory.ops if memory is not None else tuple(
-            replace(op, qubits=tuple(best[q] for q in op.qubits)) for op in ops)
+            map_op(op, best) for op in ops)
         return EmbedResult(method="embedding", swap_free=True, placement=tuple(best), swaps=0,
                            num_qubits=nq_d, num_clbits=nc_c, ops=placed_ops, memory=memory,
                            candidates=len(found) if noise is not None else 0, cost=cost)
@@ -256,7 +259,7 @@ def embed(circuit, coupling_map, *, noise=None, max_candidates: int = 64,
     if isinstance(circuit, MemoryCircuit):
         memory = replace(circuit, num_qubits=out.num_qubits, ops=out.ops, data_qubits=None,
                          ancilla_qubits=None, placement=None, routed=True)
-    swaps = sum(1 for op in out.ops if op.name == "swap")
+    swaps = sum(1 for op in walk_ops(out.ops) if op.name == "swap")
     return EmbedResult(method="routing", swap_free=swaps == 0, placement=None, swaps=swaps,
                        num_qubits=out.num_qubits, num_clbits=out.num_clbits, ops=out.ops,
                        memory=memory)

@@ -140,6 +140,54 @@ class _Frames:
             self.angle[a] = fb
 
 
+_PAULIS = {"I": [[1, 0], [0, 1]], "X": [[0, 1], [1, 0]], "Y": [[0, -1j], [1j, 0]], "Z": [[1, 0], [0, -1]]}
+
+
+def _as_pauli(u) -> Optional[str]:
+    """``"I"``/``"X"``/``"Y"``/``"Z"`` when the 2x2 unitary ``u`` is that Pauli up to phase."""
+    np = require("numpy")
+    for name, mat in _PAULIS.items():
+        if abs(abs(np.trace(np.array(mat, dtype=complex).conj().T @ u)) / 2 - 1) < _TOL:
+            return name
+    return None
+
+
+def _feedback_paulis(op) -> dict:
+    """Map qubit -> Pauli for a block that Stim can express as measurement feedback.
+
+    Stim's feedback is a Pauli controlled by one measurement record
+    (``CX rec[-k] q``), so the block must test one clbit, have no else branch
+    and a body of single-qubit gates whose product on every qubit is a Pauli
+    up to phase (Arvak's compiled ``prx(pi, 0)`` counts as ``X``).
+    """
+    np = require("numpy")
+
+    def reject(why: str):
+        raise QecxUnsupportedError(f"feed-forward block not expressible in Stim: {why}")
+
+    clbits, _ = op.condition
+    if len(clbits) != 1:
+        reject(f"condition reads {len(clbits)} clbits; Stim feedback tests one measurement")
+    if op.false_ops:
+        reject("the block has an else branch")
+    unitaries: dict = {}
+    for inner in op.true_ops:
+        if inner.name == "barrier":
+            continue
+        if inner.is_block or inner.name in ("measure", "reset") or len(inner.qubits) != 1:
+            reject(f"body contains {inner.name!r} on {len(inner.qubits)} qubit(s); only Pauli corrections are supported")
+        q = inner.qubits[0]
+        unitaries[q] = _gate_matrix(inner.name, inner.params) @ unitaries.get(q, np.eye(2, dtype=complex))
+    out = {}
+    for q, u in sorted(unitaries.items()):
+        pauli = _as_pauli(u)
+        if pauli is None:
+            reject(f"the body on qubit {q} is not a Pauli")
+        if pauli != "I":
+            out[q] = pauli
+    return out
+
+
 def _source(circuit):
     """Normalise the input to ``(num_qubits, ops, memory_or_None)``."""
     if isinstance(circuit, MemoryCircuit):
@@ -169,6 +217,14 @@ def to_stim(circuit, noise: Optional[NoiseModel] = None, *, detectors: bool = Tr
         noise: :class:`NoiseModel`, or None for a noiseless circuit.
         detectors: For memory experiments, add ``DETECTOR`` and
             ``OBSERVABLE_INCLUDE`` annotations (ignored for plain circuits).
+
+    Feed-forward blocks become Stim measurement feedback (``CX rec[-k] q``,
+    ``CY ...``, ``CZ ...``) when the block tests one clbit, has no else branch
+    and its body is a Pauli on every qubit (up to phase); ``if (!b) P`` is
+    written as ``P`` followed by the feedback. With ``noise``, each corrected
+    qubit gets the single-qubit depolarizing error of a gate whether or not the
+    branch runs (Stim cannot condition noise). Other blocks raise
+    :class:`QecxUnsupportedError`.
 
     Measurement ``i`` of the Stim circuit is the ``i``-th measurement in program
     order; for memory experiments the detectors refer to classical bits, so they
@@ -218,6 +274,21 @@ def to_stim(circuit, noise: Optional[NoiseModel] = None, *, detectors: bool = Tr
             lines.append(f"M {q}")
             record[op.clbit] = count
             count += 1
+        elif op.is_block:
+            clbit, value = op.condition[0][0], op.condition[1]
+            for q, pauli in _feedback_paulis(op).items():
+                if clbit not in record:
+                    # Never measured so far: the bit is 0, the branch is static.
+                    if value == 0:
+                        frames.gate(pauli.lower(), (), q)
+                        dep1(q)
+                    continue
+                if value == 0:  # if (!b) P  ==  P; if (b) P
+                    frames.gate(pauli.lower(), (), q)
+                if pauli != "Z":
+                    frames.flush(q)  # a pending Z rotation does not commute with X/Y
+                lines.append(f"C{pauli} rec[{record[clbit] - count}] {q}")
+                dep1(q)
         elif len(op.qubits) == 1:
             if name not in ("id", "i"):
                 frames.gate(name, op.params, op.qubits[0])

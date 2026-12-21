@@ -10,7 +10,7 @@ import arvak
 
 from ._code import QecxCode
 from ._errors import QecxError, QecxUnsupportedError
-from ._qasm import Op, emit_qasm, parse_qasm
+from ._qasm import Op, emit_qasm, map_op, parse_qasm, walk_ops
 
 __all__ = [
     "OperationCircuit",
@@ -25,7 +25,10 @@ LAYOUTS = ("dedicated-ancilla", "shared-ancilla")
 
 
 def count_ops(circuit) -> dict:
-    """Count instructions by name (``measure``, ``reset``, ``cx``, ``barrier``, ...).
+    """Count top-level instructions by name (``measure``, ``reset``, ``cx``, ``barrier``, ...).
+
+    A feed-forward block counts once as ``if_else`` (as in Qiskit's
+    ``count_ops``); the operations inside its bodies are not counted.
 
     Accepts an ``arvak.Circuit``, a QASM string, a :class:`MemoryCircuit` or an
     :class:`OperationCircuit`.
@@ -93,26 +96,29 @@ def operation_circuit(code: QecxCode, operation: str = "syndrome_measurement",
         variant: Variant name; the file's default when None.
         shape: Operand-shape index for logical gates/measurements with several shapes.
 
+    Variants with classical feed-forward (``if (c[i]) { ... }``, e.g.
+    ``knill_ec`` or ``reset_and_project``) import as circuits with
+    ``if_else`` blocks; :attr:`OperationCircuit.ops` holds them as
+    ``Op("if_else", ...)`` entries.
+
     Raises:
         QecxUnsupportedError: The variant has no QASM body, or uses classical
-            feed-forward (``if``), which ``arvak.from_qasm`` cannot parse yet.
+            control flow outside Arvak's subset (``while``, ``for``, ``switch``,
+            ``&&``, classical assignment).
     """
     name, var = code.variant(operation, key, variant, shape)
     qasm = var.get("qasm")
+    where = f"{operation}{'/' + key if key else ''}/{name}"
     if not isinstance(qasm, str):
-        raise QecxUnsupportedError(f"{operation}/{name}: variant has no QASM body")
+        raise QecxUnsupportedError(f"{where}: variant has no QASM body")
     try:
         parsed = parse_qasm(qasm)
     except QecxUnsupportedError as exc:
-        raise QecxUnsupportedError(
-            f"{operation}{'/' + key if key else ''}/{name}: {exc}. arvak.from_qasm does not "
-            "parse OpenQASM 3 'if' statements yet, so variants with feed-forward "
-            "corrections cannot be imported."
-        ) from exc
+        raise QecxUnsupportedError(f"{where}: {exc}") from exc
     try:
         arvak.from_qasm(emit_qasm(parsed.num_qubits, parsed.num_clbits, parsed.ops))
     except RuntimeError as exc:
-        raise QecxUnsupportedError(f"{operation}/{name}: arvak.from_qasm rejected the QASM: {exc}") from exc
+        raise QecxUnsupportedError(f"{where}: arvak.from_qasm rejected the QASM: {exc}") from exc
     return OperationCircuit(
         operation=operation, key=key, variant=name, qasm=qasm,
         qregs={n: (o, s) for n, o, s in parsed.qregs},
@@ -170,8 +176,8 @@ class MemoryCircuit:
     @property
     def interaction_edges(self) -> tuple:
         """Distinct qubit pairs that share a two-qubit gate."""
-        return tuple(sorted({tuple(sorted(op.qubits)) for op in self.ops
-                             if len(op.qubits) == 2 and op.name != "barrier"}))
+        return tuple(sorted({tuple(sorted(op.qubits)) for op in walk_ops(self.ops)
+                             if len(op.qubits) == 2 and op.name != "barrier" and not op.is_block}))
 
     def remap(self, placement, num_qubits: int) -> "MemoryCircuit":
         """Return the same experiment with qubit ``i`` moved to ``placement[i]``."""
@@ -180,7 +186,7 @@ class MemoryCircuit:
             raise QecxError("placement must map every qubit to a distinct physical qubit")
         if max(placement, default=-1) >= num_qubits:
             raise QecxError("placement uses a qubit outside the device")
-        ops = tuple(replace(op, qubits=tuple(placement[q] for q in op.qubits)) for op in self.ops)
+        ops = tuple(map_op(op, placement) for op in self.ops)
         def move(qs):
             return None if qs is None else tuple(placement[q] for q in qs)
         return replace(self, num_qubits=num_qubits, ops=ops, data_qubits=move(self.data_qubits),

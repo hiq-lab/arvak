@@ -73,9 +73,31 @@ Registers are flattened in declaration order, the convention `arvak.from_qasm`
 uses. Register-wide calls such as `cx q_ctrl, q_tgt;` or `measure q -> c;` are
 expanded before the circuit reaches Arvak.
 
-Variants with classical feed-forward (`if (c[i]) { ... }`, used by the
-`reset_and_project` and `knill_ec` variants) raise `QecxUnsupportedError`, because
-`arvak.from_qasm` does not parse OpenQASM 3 `if` statements yet.
+Variants with classical feed-forward (`if (c[i]) { ... }`, used by
+`reset_and_project`, `knill_ec`, the teleported logical `s` and the
+`encoded_helper` logical measurement) import as Arvak circuits with `if_else`
+blocks (Arvak 3.0). They run on `arvak.run_sim` and compile like any other
+circuit, and `to_stim` exports their corrections as Stim measurement feedback
+(`CX rec[-k] q`, `CY ...`, `CZ ...`):
+
+```python
+import arvak
+import qecx
+from arvak.integrations import qecx as aq
+
+code = aq.load(qecx.examples.path("color_666_d3.qecx"))
+oc = aq.operation_circuit(code, "state_preparation", "0", "reset_and_project")
+print(oc.circuit.has_control_flow(), aq.count_ops(oc)["if_else"])  # True 5
+print(aq.to_stim(oc))  # ... M 7 8 9 / CZ rec[-3] 0 rec[-2] 0 ...
+counts = arvak.run_sim(oc.circuit, 100)
+```
+
+Stim feedback needs a block that tests one clbit, has no `else` and applies a
+Pauli (up to phase) on each qubit; other blocks raise `QecxUnsupportedError` in
+`to_stim`. With a noise model, a corrected qubit gets a gate's depolarizing error
+whether or not the branch runs, because Stim cannot condition noise. `while`,
+`for`, `switch`, `&&`/`||` and classical assignment are still rejected with
+`QecxUnsupportedError`.
 
 ## Memory experiments that fit the hardware
 
@@ -193,8 +215,9 @@ at levels 0 to 3 and checks operation counts and semantics with Stim.
 
 ## Limitations
 
-- Feed-forward variants (`if` statements) cannot be imported until `arvak.from_qasm`
-  supports classical control.
+- Feed-forward is limited to `if`/`else`; QASM loops and classical arithmetic are
+  rejected. `knill_ec` needs 3n qubits, so on `arvak.run_sim` (20 qubits) only the
+  smallest codes fit; Stim handles all of them.
 - `syndrome_circuit` measures checks one after another; it does not parallelise
   checks into layers.
 - `logical_error_rate` uses PyMatching. For codes with hyperedge errors (color codes)

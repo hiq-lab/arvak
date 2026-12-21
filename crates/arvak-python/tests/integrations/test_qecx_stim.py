@@ -380,3 +380,84 @@ def test_every_example_decodes(name):
     rate = aq.logical_error_rate(mem, aq.NoiseModel.uniform(0.0005, 0.002, 0.005), shots=3000, seed=2)
     assert 0.0 <= rate < 0.2
     assert not math.isnan(rate)
+
+
+# ── Feed-forward export (Stim measurement feedback) ─────────────────────────
+
+_FF_HEAD = 'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[3] q;\nbit[3] c;\n'
+
+
+def test_feedback_bit_condition_is_cx_rec():
+    c = aq.to_stim(_FF_HEAD + "h q[0];\nc[0] = measure q[0];\nif (c[0]) { x q[1]; }\nc[1] = measure q[1];")
+    assert "CX rec[-1] 1" in str(c)
+    # The correction copies the random outcome: c[1] == c[0] on every shot.
+    s = c.compile_sampler(seed=1).sample(1000)
+    assert (s[:, 0] == s[:, 1]).all() and 300 < s[:, 0].sum() < 700
+
+
+def test_feedback_negated_condition_is_pauli_plus_feedback():
+    c = aq.to_stim(_FF_HEAD + "h q[0];\nc[0] = measure q[0];\nif (!c[0]) { x q[1]; }\nc[1] = measure q[1];")
+    text = str(c)
+    assert "CX rec[-1] 1" in text and text.index("H 1") < text.index("CX rec[-1] 1")
+    s = c.compile_sampler(seed=2).sample(1000)
+    assert (s[:, 0] != s[:, 1]).all()
+
+
+def test_feedback_y_z_and_rec_offsets():
+    src = _FF_HEAD + (
+        "h q[0];\nc[0] = measure q[0];\nh q[1];\nc[1] = measure q[1];\n"
+        "if (c[0]) { z q[2]; }\nif (c[0]) { y q[2]; }\nc[2] = measure q[2];")
+    text = str(aq.to_stim(src))
+    assert "CZ rec[-2] 2" in text and "CY rec[-2] 2" in text
+
+
+def test_feedback_on_unmeasured_bit_is_static():
+    # c[2] was never written: it is 0, so `if (!c[2])` always runs and `if (c[2])` never does.
+    c = aq.to_stim(_FF_HEAD + "if (!c[2]) { x q[0]; }\nif (c[2]) { x q[1]; }\nc[0] = measure q[0];\nc[1] = measure q[1];")
+    assert "rec" not in str(c)
+    s = c.compile_sampler(seed=0).sample(100)
+    assert s[:, 0].all() and not s[:, 1].any()
+
+
+def test_feedback_product_of_body_gates_is_a_pauli():
+    # prx(pi, pi/2) then prx(pi, 0): Z up to phase (Arvak's IQM-basis output shape).
+    c = aq.to_stim(_FF_HEAD + "h q[0];\nc[0] = measure q[0];\nif (c[0]) { h q[1]; x q[1]; h q[1]; }\nc[1] = measure q[1];")
+    assert "CZ rec[-1] 1" in str(c)
+
+
+@pytest.mark.parametrize("body,why", [
+    ("if (c[0]) { h q[1]; }", "not a Pauli"),
+    ("if (c[0]) { cx q[1], q[2]; }", "only Pauli"),
+    ("if (c[0]) { x q[1]; } else { z q[1]; }", "else"),
+    ("if (c[0:1] == 2) { x q[1]; }", "clbits"),
+    ("if (c[0]) { c[1] = measure q[1]; }", "only Pauli"),
+])
+def test_feedback_not_expressible_is_rejected(body, why):
+    with pytest.raises(aq.QecxUnsupportedError, match=why):
+        aq.to_stim(_FF_HEAD + "h q[0];\nc[0] = measure q[0];\n" + body)
+
+
+def test_feedback_x_after_non_clifford_frame_is_rejected():
+    # A pending rz(0.3) does not commute with a conditional X.
+    src = _FF_HEAD + "h q[0];\nc[0] = measure q[0];\nrz(0.3) q[1];\nif (c[0]) { x q[1]; }\nrz(-0.3) q[1];"
+    with pytest.raises(aq.QecxUnsupportedError):
+        aq.to_stim(src)
+    # A conditional Z commutes with it, so the frame cancels later.
+    ok = src.replace("{ x q[1]; }", "{ z q[1]; }")
+    assert "CZ rec[-1] 1" in str(aq.to_stim(ok))
+
+
+def test_feedback_matches_aer_on_teleportation():
+    """Teleport |1> with X/Z feed-forward: Stim (our export) == Aer == Arvak sim: always 1."""
+    aer = pytest.importorskip("qiskit_aer")
+    qasm3 = pytest.importorskip("qiskit.qasm3")
+    src = ('OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[3] q;\nbit[3] c;\n'
+           "x q[0];\nh q[1];\ncx q[1], q[2];\ncx q[0], q[1];\nh q[0];\n"
+           "c[0] = measure q[0];\nc[1] = measure q[1];\n"
+           "if (c[1]) { x q[2]; }\nif (c[0]) { z q[2]; }\nc[2] = measure q[2];")
+    s = aq.to_stim(src).compile_sampler(seed=4).sample(2000)
+    assert s[:, 2].all()
+    counts = aer.AerSimulator(method="stabilizer", seed_simulator=4).run(
+        qasm3.loads(src), shots=2000).result().get_counts()
+    assert all(k[0] == "1" for k in counts)
+    assert all(k[0] == "1" for k in arvak.run_sim(arvak.from_qasm(src), 500))

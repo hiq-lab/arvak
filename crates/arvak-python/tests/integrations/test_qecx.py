@@ -275,14 +275,16 @@ def _variants():
 @pytest.mark.parametrize("name,info", list(_variants()))
 def test_operation_circuit_every_variant(name, info):
     code = example(name)
-    if info.feed_forward:
-        with pytest.raises(aq.QecxUnsupportedError, match="if"):
-            aq.operation_circuit(code, info.operation, info.key, info.variant, info.shape or 0)
-        return
     oc = aq.operation_circuit(code, info.operation, info.key, info.variant, info.shape or 0)
     circ = oc.circuit
     assert circ.num_qubits == oc.num_qubits
     assert circ.num_clbits == oc.num_clbits
+    # Feed-forward variants import with their if blocks (semantics are checked
+    # against Aer and Stim in test_qecx_feed_forward.py).
+    assert circ.has_control_flow() == info.feed_forward
+    assert any(op.is_block for op in oc.ops) == info.feed_forward
+    if info.feed_forward:
+        assert len(circ.if_else_blocks()) == aq.count_ops(oc)["if_else"] > 0
     # Gate counts: Arvak's parse == our reader == Qiskit's OpenQASM 3 importer.
     ours = aq.count_ops(oc)
     assert aq.count_ops(circ) == ours
@@ -311,8 +313,19 @@ def test_operation_circuit_errors():
         aq.operation_circuit(code, "syndrome_measurement", variant="nope")
     with pytest.raises(aq.QecxError, match="available"):
         aq.operation_circuit(code, "teleport")
-    with pytest.raises(aq.QecxUnsupportedError):
-        aq.operation_circuit(code, "state_preparation", "0", "reset_and_project")
+    # Feed-forward variants are supported since 3.0 ...
+    oc = aq.operation_circuit(code, "state_preparation", "0", "reset_and_project")
+    assert oc.circuit.has_control_flow()
+    # ... other classical control flow is still rejected loudly.
+    doc = aq.export(code)
+    var = doc["operations"]["state_preparation"]["0"]["variants"]["reset_and_project"]
+    for loop in ("while (c_synd[0]) { z q_data[0]; }", "for int i in [0:1] { z q_data[0]; }",
+                 "if (c_synd[0] && c_synd[1]) { z q_data[0]; }"):
+        var["qasm"] = var["qasm"].rstrip() + "\n" + loop + "\n"
+        broken = aq.load(doc, validate=False)  # qecx's validator rejects it too
+        with pytest.raises(aq.QecxUnsupportedError):
+            aq.operation_circuit(broken, "state_preparation", "0", "reset_and_project")
+        var["qasm"] = var["qasm"].replace(loop + "\n", "")
 
 
 def test_default_variant_is_used():
@@ -409,3 +422,88 @@ def test_qasm_reader_matches_arvak_on_random_circuits():
         parsed = parse_qasm(arvak.to_qasm(c))
         assert sorted(op.name for op in parsed.ops) == sorted(expected)
         assert parsed.num_qubits == n and parsed.num_clbits == n
+
+
+# ── Feed-forward in the QASM reader/writer ──────────────────────────────────
+
+_FF_SRC = """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[2] c;
+bit[3] d;
+let a = d[{0, 2}];
+h q[0];
+c[0] = measure q[0];
+if (c[0]) { x q[1]; }
+if (!c[1]) { z q[1]; } else { y q[2]; h q[2]; }
+if (c == 2) { x q[2]; }
+if (2 != c) x q[0];
+if (a == 3) { h q[0]; }
+if (d[1] == false) { if (c[0]) { cx q[0], q[1]; } }
+else if (c[1] == 1) { x q[0]; } else { z q[0]; }
+if (d[0:1] != 1) { s q[2]; }
+d[0] = measure q[2];
+"""
+
+
+def test_parse_feed_forward_conditions():
+    ops = parse_qasm(_FF_SRC).ops
+    blocks = [op for op in ops if op.is_block]
+    assert [b.condition for b in blocks] == [
+        ((0,), 1), ((1,), 0), ((0, 1), 2), ((0, 1), 2), ((2, 4), 3), ((3,), 0), ((2, 3), 1)]
+    # `2 != c` swaps the branches: x q[0] runs in the else branch.
+    assert blocks[3].true_ops == () and blocks[3].false_ops[0].name == "x"
+    assert blocks[6].true_ops == () and blocks[6].false_ops[0].name == "s"
+    # else-if chain nests.
+    nested = blocks[5]
+    assert nested.true_ops[0].is_block and nested.false_ops[0].is_block
+    assert nested.false_ops[0].condition == ((1,), 1)
+    assert [o.name for o in nested.false_ops[0].false_ops] == ["z"]
+    assert nested.qubits == (0, 1)
+
+
+def test_emit_feed_forward_round_trips_through_arvak():
+    from arvak.integrations.qecx._qasm import emit_qasm
+
+    parsed = parse_qasm(_FF_SRC)
+    text = emit_qasm(parsed.num_qubits, parsed.num_clbits, parsed.ops)
+    assert "let _cond0 = c[{2, 4}];" in text and "c[0:1] == 2" in text and "!c[1]" in text
+    circ = arvak.from_qasm(text)
+    assert len(circ.if_else_blocks()) == 7
+    assert parse_qasm(arvak.to_qasm(circ)).ops == parsed.ops
+    assert parse_qasm(text).ops == parsed.ops
+
+
+@pytest.mark.parametrize("stmt", [
+    "while (c[0]) { x q[0]; }",
+    "for int i in [0:1] { x q[0]; }",
+    "if (c[0] && c[1]) { x q[0]; }",
+    "if (c[0] || c[1]) { x q[0]; }",
+    "if (c > 1) { x q[0]; }",
+    "if (c) { x q[0]; }",
+    "c[0] = 1;",
+    "int i = 3;",
+])
+def test_parse_unsupported_control_flow(stmt):
+    src = 'OPENQASM 3.0;\nqubit[1] q;\nbit[2] c;\n' + stmt
+    with pytest.raises(aq.QecxUnsupportedError):
+        parse_qasm(src)
+    assert parse_qasm(src, strict=False).ops == ()
+
+
+def test_parse_feed_forward_errors():
+    head = 'OPENQASM 3.0;\nqubit[1] q;\nbit[2] c;\n'
+    with pytest.raises(aq.QecxError, match="does not fit"):
+        parse_qasm(head + "if (c == 4) { x q[0]; }")
+    with pytest.raises(aq.QecxError, match="without a preceding"):
+        parse_qasm(head + "else { x q[0]; }")
+    with pytest.raises(aq.QecxError, match="inside an if block"):
+        parse_qasm(head + "if (c[0]) { qubit[1] r; }")
+
+
+def test_remap_recurses_into_blocks():
+    from arvak.integrations.qecx._qasm import map_op
+
+    blk = parse_qasm(_FF_SRC).ops[2]
+    moved = map_op(blk, [5, 6, 7], [10, 11, 12, 13, 14])
+    assert moved.condition == ((10,), 1) and moved.true_ops[0].qubits == (6,) and moved.qubits == (6,)
