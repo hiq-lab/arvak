@@ -36,6 +36,9 @@ qrisp = ["qrisp>=0.4.0"]
 cirq = ["cirq>=1.0.0", "cirq-core>=1.0.0", "ply>=3.11"]
 pennylane = ["pennylane>=0.32.0"]
 chemistry = ["pyscf>=2.4.0", "pennylane>=0.32.0"]
+# QECX (Haiqu's QEC Exchange format) import/export; python-qecx needs Python >= 3.12.
+# Stim export and logical error rates additionally need: pip install stim pymatching
+qecx = ["python-qecx>=0.1.1; python_version >= '3.12'"]
 # Nathan research optimizer
 nathan = ["httpx>=0.27"]
 # Variational QUBO solvers and graph partitioning
@@ -45,7 +48,7 @@ optimize-sklearn = ["arvak[optimize]", "scikit-learn>=1.3"]
 # Notebook support
 notebook = ["jupyter>=1.0.0", "matplotlib>=3.5.0"]
 # All integrations
-all = ["arvak[qiskit,qrisp,cirq,pennylane,chemistry,notebook,nathan,optimize-sklearn]"]
+all = ["arvak[qiskit,qrisp,cirq,pennylane,chemistry,notebook,nathan,optimize-sklearn,qecx]"]
 
 [project.scripts]
 arvak-demo = "arvak.demo:main"
