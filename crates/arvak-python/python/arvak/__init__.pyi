@@ -2,6 +2,8 @@
 
 from typing import List, Optional, Union
 
+__version__: str
+
 class QubitId:
     """Unique identifier for a qubit within a circuit."""
 

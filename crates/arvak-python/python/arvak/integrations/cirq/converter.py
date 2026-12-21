@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Sequence
 # underscore aliases stay importable from here for existing callers.
 from .._qasm import qasm2_to_qasm3 as _qasm2_to_qasm3
 from .._qasm import qasm3_to_qasm2 as _qasm3_to_qasm2
+from .._qasm import split_global_phase as _split_global_phase
 
 if TYPE_CHECKING:
     import cirq
@@ -166,7 +167,7 @@ def arvak_to_cirq(circuit: 'arvak.Circuit',
     import arvak
 
     # Export Arvak circuit to OpenQASM 3.0, then down-convert to 2.0
-    qasm3_str = arvak.to_qasm(circuit)
+    qasm3_str, global_phase = _split_global_phase(arvak.to_qasm(circuit))
     qasm2_str = _strip_barriers(_qasm3_to_qasm2(qasm3_str))
 
     # Import into Cirq
@@ -176,6 +177,11 @@ def arvak_to_cirq(circuit: 'arvak.Circuit',
     # resolve symbolic sub-expressions like ``rz(-p1)``. Inline them.
     cirq_circuit = cirq.unroll_circuit_op(cirq_circuit, deep=True,
                                           tags_to_check=None)
+    if global_phase:
+        # QASM 2.0 cannot carry Arvak's gphase; re-attach it losslessly.
+        import numpy as np
+        cirq_circuit = cirq_circuit + cirq.Moment(
+            cirq.global_phase_operation(np.exp(1j * global_phase)))
 
     if qubits is not None:
         qubits = list(qubits)

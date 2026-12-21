@@ -253,11 +253,29 @@ impl PyCouplingMap {
     /// Args:
     ///     num_qubits: Total number of physical qubits.
     ///     edges: List of (q1, q2) tuples representing bidirectional edges.
+    ///
+    /// Raises:
+    ///     ValueError: If an edge names a qubit >= num_qubits or is a self-loop.
     #[staticmethod]
-    fn from_edge_list(num_qubits: u32, edges: Vec<(u32, u32)>) -> Self {
-        Self {
-            inner: arvak_compile::CouplingMap::from_edge_list(num_qubits, &edges),
+    fn from_edge_list(num_qubits: u32, edges: Vec<(u32, u32)>) -> PyResult<Self> {
+        // Out-of-range indices used to panic inside the distance-matrix
+        // precomputation, which aborted the interpreter.
+        if let Some(&(a, b)) = edges
+            .iter()
+            .find(|&&(a, b)| a >= num_qubits || b >= num_qubits)
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "edge ({a}, {b}) references a qubit outside 0..{num_qubits}"
+            )));
         }
+        if let Some(&(a, _)) = edges.iter().find(|&&(a, b)| a == b) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "edge ({a}, {a}) is a self-loop"
+            )));
+        }
+        Ok(Self {
+            inner: arvak_compile::CouplingMap::from_edge_list(num_qubits, &edges),
+        })
     }
 
     fn __repr__(&self) -> String {

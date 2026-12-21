@@ -290,7 +290,11 @@ def arvak_to_qrisp(circuit: arvak.Circuit) -> QuantumCircuit:
 
     import arvak
 
-    from .._qasm import qasm3_to_qasm2
+    from .._qasm import qasm3_to_qasm2, split_global_phase
 
-    qasm2_str = qasm3_to_qasm2(arvak.to_qasm(circuit))
-    return QuantumCircuit.from_qasm_str(qasm2_str)
+    qasm3_str, phase = split_global_phase(arvak.to_qasm(circuit))
+    qc = QuantumCircuit.from_qasm_str(qasm3_to_qasm2(qasm3_str))
+    if phase and qc.qubits:
+        # QASM 2.0 has no global phase; re-apply it as Qrisp's gphase gate.
+        qc.gphase(phase, qc.qubits[0])
+    return qc

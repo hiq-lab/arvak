@@ -54,6 +54,14 @@ from arvak._native import (
 # Import integration registry
 from arvak.integrations import IntegrationRegistry
 
+try:
+    from importlib.metadata import PackageNotFoundError as _PkgNotFound
+    from importlib.metadata import version as _pkg_version
+
+    __version__: str = _pkg_version("arvak")
+except _PkgNotFound:  # running from a source tree without an install
+    __version__ = "0+unknown"
+
 # Submodules with optional dependencies — truly lazy-loaded via __getattr__.
 # nathan requires httpx (pip install arvak[nathan])
 # optimize requires numpy + scipy (pip install arvak[optimize])
@@ -170,6 +178,7 @@ def PENNYLANE_AVAILABLE() -> bool:
 
 # Export public API
 __all__ = [
+    "__version__",
     # Core types
     "Circuit",
     "QubitId",

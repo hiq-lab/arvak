@@ -130,7 +130,12 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"               # smaller binaries, no unwind overhead
+# panic = "unwind" (the Rust default) on purpose. With "abort", a panic in
+# the arvak._native Python extension killed the interpreter instead of
+# raising PanicException, and the catch_unwind guards at the C ABI
+# boundary (arvak-qdmi-device) and in tokio tasks could not work
+# in release builds.
+panic = "unwind"
 strip = "symbols"             # smaller binaries for distribution
 
 # --- Release with fat LTO (slower build, faster binary) ---

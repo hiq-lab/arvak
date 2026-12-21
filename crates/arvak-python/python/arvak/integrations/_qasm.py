@@ -8,7 +8,46 @@ two versions; gate bodies pass through unchanged.
 
 from __future__ import annotations
 
+import math
 import re
+
+_GPHASE_RE = re.compile(r'^\s*gphase\s*\(\s*([^;]*?)\s*\)\s*;\s*$')
+
+
+def split_global_phase(qasm3: str) -> tuple[str, float]:
+    """Remove top-level ``gphase(θ);`` statements and return their sum.
+
+    Arvak's emitter writes a circuit's global phase as ``gphase(θ);``
+    (OpenQASM 3). OpenQASM 2 has no global-phase statement, so callers that
+    down-convert strip it here and re-apply the phase in the target
+    framework's own representation.
+
+    Only numeric literals (as Arvak's emitter writes them after constant
+    folding, plus ``pi`` multiples) are accepted; anything else raises
+    ``ValueError`` instead of being silently dropped.
+    """
+    phase = 0.0
+    out = []
+    for line in qasm3.splitlines():
+        m = _GPHASE_RE.match(line)
+        if m is None:
+            out.append(line)
+            continue
+        phase += _eval_phase(m.group(1))
+    return '\n'.join(out), phase
+
+
+def _eval_phase(expr: str) -> float:
+    text = expr.replace('π', 'pi').strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    m = re.fullmatch(r'(-?)\s*(?:([0-9.eE+-]+)\s*\*\s*)?pi(?:\s*/\s*([0-9.eE+-]+))?', text)
+    if m is None:
+        raise ValueError(f'unsupported gphase expression: {expr!r}')
+    value = math.pi * float(m.group(2) or 1.0) / float(m.group(3) or 1.0)
+    return -value if m.group(1) else value
 
 
 def qasm2_to_qasm3(qasm2: str) -> str:
@@ -64,8 +103,10 @@ def qasm3_to_qasm2(qasm3: str) -> str:
     - ``qubit[N] q;`` → ``qreg q[N];``
     - ``bit[N] c;`` → ``creg c[N];``
     - ``c[i] = measure q[i];`` → ``measure q[i] -> c[i];``
+    - ``gphase(θ);`` → removed (QASM 2.0 cannot express a global phase;
+      use :func:`split_global_phase` first to recover it)
     """
-    lines = qasm3.splitlines()
+    lines = split_global_phase(qasm3)[0].splitlines()
     out = []
     for line in lines:
         stripped = line.strip()
