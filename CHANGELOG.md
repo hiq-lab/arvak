@@ -9,12 +9,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 A correctness release. Every framework integration is now tested against the
 framework's own simulator, the core gained an independent differential and
-regression harness, and QDMI support was brought in line with the QDMI 1.3/1.4
-specification. Upgrading from 2.x: see
+regression harness, QDMI support was brought in line with the QDMI 1.3/1.4
+specification, and the IR gained classical if/else feed-forward (dynamic
+circuits). Upgrading from 2.x: see
 [docs/migration/3.0.0.md](docs/migration/3.0.0.md).
 
 ### Added
 
+- **Classical if/else feed-forward (dynamic circuits)** across the core and
+  every framework integration. A block `if (cond) { ... } else { ... }` runs
+  a body depending on mid-circuit measurement results; bodies may hold gates,
+  measure, reset, barrier, delay and nested blocks.
+  - IR: `InstructionKind::IfElse(Box<IfElse>)` with a `Condition`
+    (`Bit { clbit, value }` or `Register { clbits, value }`, `clbits[0]` least
+    significant) and true/false bodies; builders `Circuit::if_else`,
+    `if_then`, `append_if_else`, `Instruction::if_else`; queries
+    `has_control_flow()`, `max_block_depth()`. A block is one DAG node over
+    the qubits and clbits its bodies use.
+  - OpenQASM 3 subset (parser and emitter): `if`/`else`, `else if`, nesting;
+    conditions `b`, `!b`, `b == 0|1|true|false`, `b != ...`, `reg == int`,
+    `reg != int`, on a register, a slice `r[a:b]`, a set `r[{i,j}]` or a
+    `let` alias. OpenQASM 2 `if (c == n)` parses.
+  - Compiler: every pass handles blocks (no pass moves an operation into,
+    out of or across a block). Routing gives each body the layout at block
+    entry and closes it with a SWAP network that restores that layout
+    (`CouplingMap::permutation_swaps`), so coupling holds inside bodies and
+    the outer layout is unchanged. `VerifyCompilation` compares blocks
+    branch by branch.
+  - Simulator: blocks run per shot, the condition is read at block entry.
+  - HAL: feature `"dynamic_circuits"` (`FEATURE_DYNAMIC_CIRCUITS`) and
+    `arvak_hal::check_dynamic_circuits`. The simulator and IBM advertise it;
+    every other adapter rejects blocks in `validate()` and `submit()`.
+  - Python: `Circuit.if_else(cond, true_body, false_body=None)`, Qiskit-style
+    `with qc.if_test(cond) as else_:` / `with else_:` (nests),
+    `arvak.Condition`, `qc.has_control_flow()`, `qc.if_else_blocks()`
+    (`IfElseOp` views); conditions as `Condition`, `(clbit, bool|0|1)`,
+    `([clbits], int)` or `(creg_name, int)`. `from_qasm`, `to_qasm`,
+    `compile` and `run_sim` handle blocks.
+  - Qiskit: `if_test`/`IfElseOp` in both directions (bit and register
+    conditions, `expr.equal`/`not_equal`, `logic_not`, `bool(reg)` and
+    `!reg`, else, nesting, measure/reset in bodies); `ArvakBackend` lists
+    `if_else` in its `Target` when the backend has dynamic circuits, so
+    `transpile(qc, backend=...)` keeps blocks.
+  - Cirq: classically controlled operations (`KeyCondition`, multi-key and
+    sympy conditions) to Arvak blocks and back (`with_classical_controls`);
+    `ArvakSampler` runs mid-circuit measurements and classical controls on
+    `sim`.
+  - PennyLane: `qml.measure` + `qml.cond` become Arvak blocks without extra
+    wires (deferral only for conditions on more than 6 measurements);
+    `arvak_to_qfunc` emits `qml.cond`; `ArvakDevice` runs them natively on
+    backends with dynamic circuits.
+  - Qrisp: `c_if` to and from Arvak blocks (else branches expand into one
+    `c_if` per other value, up to 4 condition bits).
+  - QECX: the feed-forward variants (`knill_ec`, `reset_and_project`,
+    teleported `s`, `encoded_helper`) import with `operation_circuit` and
+    export to Stim with measurement feedback (`CX/CY/CZ rec[-k] q`).
+  - QDMI: feed-forward verified on MQT DDSIM (QDMI 1.4 and 1.3) and through
+    `arvak-qdmi-device`; the HAL QDMI adapter does not advertise dynamic
+    circuits and rejects blocks before submission.
+  - Not supported (each raises an error naming the construct): `while`,
+    `for`, `switch`, `&&`/`||`, comparisons other than `==`/`!=`, classical
+    assignment and arithmetic, `int`/`float`/`input`/`def` declarations.
 - **QECX import/export: interoperability with Haiqu's QEC Exchange format**
   (`arvak.integrations.qecx`, extra `arvak[qecx]`, python-qecx >= 0.1.1,
   Python >= 3.12). Load QECX files (JSON, ZIP, `$ref`) into an immutable
@@ -55,7 +110,8 @@ specification. Upgrading from 2.x: see
   (`run`/`run_async`, batches, per-circuit shots, Jasp `backend_sampler`);
   new `qrisp_to_qasm3`.
 - PennyLane: shot vectors, parameter broadcasting, mid-circuit measurements
-  (`qml.measure`, `qml.cond`, `reset=True`) via deferred measurement;
+  (`qml.measure`, `qml.cond`, `reset=True`), natively on backends with
+  dynamic circuits and via deferred measurement otherwise;
   `arvak_to_qfunc`; `wire_labels=` on `pennylane_to_arvak`.
 - Cirq: `ArvakSampler(seed=...)`; optional `qubits=` mapping on
   `cirq_to_arvak`/`arvak_to_cirq`.
@@ -74,7 +130,8 @@ specification. Upgrading from 2.x: see
   the 1q ops behind them are kept (#59, regression-tested).
 - **Classically conditioned gates** were silently executed unconditionally
   (no clbit edges in the DAG, condition dropped by basis translation, written
-  unconditionally by both emitters). They are now rejected (see Breaking).
+  unconditionally by both emitters). `Gate::with_condition` is removed;
+  feed-forward is expressed with if/else blocks (see Added and Breaking).
 - `CircuitDag::substitute_node` appended the replacement at the end of the
   circuit instead of in place.
 - QASM3 emitter dropped the global phase; it now emits `gphase(θ)`, so
@@ -151,8 +208,18 @@ specification. Upgrading from 2.x: see
 
 Rust:
 
-- `CircuitDag::apply` rejects classically conditioned gates with
-  `IrError::UnsupportedCondition` (new variant); both emitters refuse them.
+- `Gate::condition`, `Gate::with_condition` and `ClassicalCondition` are
+  removed (they were never executed). Use `Circuit::if_then` /
+  `Circuit::if_else` / `Instruction::if_else`. Serialized gates with a
+  `"condition"` key fail to deserialize instead of losing the condition.
+- `InstructionKind` has a new variant `IfElse`; exhaustive `match`es need an
+  arm. `IrError` gains `InvalidControlFlow` and `ControlFlowTooDeep`.
+- Backends without the `"dynamic_circuits"` feature reject circuits with
+  if/else blocks in `validate()` and `submit()`.
+- QASM3 parser: classical assignment (`c[0] = 1;`) is an error (it was
+  silently skipped); `!` is logical not (it was arithmetic negation);
+  `for`, `while`, `switch`, `&&`/`||` and `int`/`float`/`input`/`def`
+  declarations raise `ParseError::Unsupported` naming the construct.
 - `topological_ops` returns program order (lowest-index Kahn sort) instead of
   petgraph DFS order; independent ops may come out in a different, valid
   order, and emitted QASM follows source order.
@@ -178,6 +245,16 @@ Rust:
 
 Python:
 
+- `Circuit.size()` and `depth()` count an if/else block as one operation.
+- PennyLane: `pennylane_to_arvak` keeps `qml.cond` as Arvak blocks instead of
+  deferring onto extra wires (up to 6 measurements per condition);
+  `ArvakDevice` runs `qml.measure`/`qml.cond` natively on `sim`.
+  `qml.measure(..., postselect=...)` raises `DeviceError`.
+- Cirq: `ArvakSampler` accepts mid-circuit measurements and classically
+  controlled operations on backends with dynamic circuits (it rejected them).
+- Qrisp: `c_if` converts instead of raising.
+- QECX: `operation_circuit` returns circuits for feed-forward variants
+  instead of raising `QecxUnsupportedError`.
 - `arvak.compile`/`compile_with_layout` raise `ValueError` for
   `optimization_level > 3` (it was clamped to 3).
 - `CouplingMap.from_edge_list` raises `ValueError` for out-of-range edges.
@@ -214,6 +291,16 @@ Python:
 - QDMI: 244 tests against the real MQT DDSIM device for QDMI 1.4 and 1.3
   (loader, exported device against a live gRPC server, both adapter ABIs
   against MQT Core's real drivers).
+- Classical if/else feed-forward, each checked against the framework's own
+  simulator with dynamic circuits (exact outcomes for deterministic
+  feed-forward, a statistical bound otherwise): core builders, uncompiled
+  and compiled (levels 0-3, linear/star/Garnet, IQM/Heron/universal bases)
+  against Qiskit Aer (`test_classical_if.py`, 229 tests: 14 hand-written and
+  200 seeded random circuits); Qiskit (91), Cirq (76), PennyLane (58), Qrisp
+  (51) and QECX/Stim (242) integration suites; Rust parser/emitter (14),
+  compiler pipeline and routing property tests (16: 300 full-pipeline cases
+  with exact distributions, 240 routing cases), MQT DDSIM via QDMI (3) and
+  the exported QDMI device (1).
 
 ## [2.2.1] - 2026-07-12
 

@@ -29,6 +29,8 @@ from arvak._native import (
     # Classical feed-forward
     Condition,
     IfElseOp,
+    IfTest,
+    ElseContext,
     # Compilation types
     Layout,
     CouplingMap,
@@ -189,6 +191,8 @@ __all__ = [
     # Classical feed-forward
     "Condition",
     "IfElseOp",
+    "IfTest",
+    "ElseContext",
     # Compilation types
     "Layout",
     "CouplingMap",

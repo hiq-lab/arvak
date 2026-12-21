@@ -623,7 +623,9 @@ def test_if_else_builder_forms():
 def test_if_test_context_manager_and_else():
     qc = Circuit("ctx", 2, 2)
     qc.h(0).measure(0, 0)
+    assert isinstance(qc.if_test((0, 1)), arvak.IfTest)
     with qc.if_test((0, 1)) as else_:
+        assert isinstance(else_, arvak.ElseContext)
         qc.x(1)
         with qc.if_test((1, 0)):
             qc.z(1)

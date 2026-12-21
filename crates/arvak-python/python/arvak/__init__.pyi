@@ -69,10 +69,23 @@ class IfElseOp:
     def clbits(self) -> List[ClbitId]: ...
 
 class ElseContext:
+    """The ``else_`` of an ``if_test`` block (``with qc.if_test(c) as else_:``).
+
+    Enter it once, directly after its ``if_test`` block and in the same body
+    (at top level or inside another block's body); otherwise ``__enter__``
+    raises ``RuntimeError``.
+    """
+
     def __enter__(self) -> None: ...
     def __exit__(self, exc_type, exc_value, traceback) -> bool: ...
 
 class IfTest:
+    """Context manager returned by :meth:`Circuit.if_test`.
+
+    While open, the circuit's gate methods write into the block's body.
+    An exception inside the body leaves the circuit unchanged.
+    """
+
     def __enter__(self) -> ElseContext: ...
     def __exit__(self, exc_type, exc_value, traceback) -> bool: ...
 
@@ -88,7 +101,9 @@ class Circuit:
     def __init__(
         self, name: str, num_qubits: int = 0, num_clbits: int = 0
     ) -> None: ...
-    def depth(self) -> int: ...
+    def depth(self) -> int:
+        """Circuit depth; an if/else block counts as one layer."""
+        ...
     def add_qubit(self) -> QubitId: ...
     def add_clbit(self) -> ClbitId: ...
     def add_qreg(self, name: str, size: int) -> List[QubitId]: ...
@@ -157,16 +172,27 @@ class Circuit:
         """
         ...
     def if_test(self, condition: ConditionArg) -> IfTest:
-        """Qiskit-style context manager::
+        """Qiskit-style context manager; blocks and else branches nest::
 
             with qc.if_test((0, 1)) as else_:
                 qc.x(1)
+                with qc.if_test((1, 0)) as inner_else:
+                    qc.h(1)
+                with inner_else:
+                    qc.z(1)
             with else_:
                 qc.z(1)
+
+        Changing the circuit's width (``add_qubit``, ``add_creg``,
+        ``measure_all`` ...) inside an open block raises ``RuntimeError``.
         """
         ...
-    def has_control_flow(self) -> bool: ...
-    def if_else_blocks(self) -> List[IfElseOp]: ...
+    def has_control_flow(self) -> bool:
+        """Whether the circuit contains an if/else block."""
+        ...
+    def if_else_blocks(self) -> List[IfElseOp]:
+        """Read-only views of the top-level if/else blocks, in program order."""
+        ...
 
     # Pre-built circuits
     @staticmethod

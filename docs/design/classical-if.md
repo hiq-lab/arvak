@@ -1,6 +1,6 @@
 # Design: classical `if`/`else` feed-forward (dynamic circuits) for Arvak 3.0
 
-Status: **proposed** (design agent, branch `feat/classical-if`, base `release/3.0.0` @ `5fe23c6`)
+Status: **implemented** for 3.0.0 (all phases 1-7; landed from `feat/classical-if` into `release/3.0.0`, see §19). Originally proposed on base `release/3.0.0` @ `5fe23c6`.
 Scope: Arvak core IR, DAG, compiler passes, OpenQASM 3 parser/emitter, statevector simulator,
 HAL capability gating, Python bindings, framework integrations (Qiskit, Cirq, PennyLane, Qrisp, QECX/Stim).
 
@@ -557,6 +557,30 @@ of the core change. Deviations from the text above, each with its reason:
 12. **`VerifyCompilation` failures** are reported as
     `CompileError::PassFailed` with the branch assignment in the reason (no
     new error variant).
-13. **Not done here (open):** `arvak-eval` gate counting does not recurse
-    into bodies; the dashboard DTO renders a block as one operation labelled
+13. **Eval and dashboard.** `arvak-eval` (input metrics, pass snapshots,
+    emitter coverage, hybrid orchestration DAG) counts the operations of
+    both branches of every block (`ops::leaf_ops`, fixed while landing,
+    §19). The dashboard DTO still renders a block as one operation labelled
     with its condition and body sizes (no nested operation lists).
+
+## 19. Landing status (3.0.0)
+
+* Phases 1-5 (core), phase 6 (Qiskit, Cirq, PennyLane, Qrisp, QECX/Stim,
+  QDMI/DDSIM verification, arvak-lite pass-through) and phase 7 (CHANGELOG,
+  `docs/migration/3.0.0.md`, `__init__.pyi`) are done.
+* Fixed during landing review:
+  * `arvak-eval` ignored operations inside blocks (§18.13).
+  * Python builder: the `else_` of an `if_test` nested in another block's
+    body raised "else_ must directly follow its if_test block". Each open
+    body now has a scope id and `else_` checks it is entered in the body
+    its `if_test` was appended to.
+  * Qiskit (`arvak.integrations.qiskit` and arvak-lite): `expr.cast(reg,
+    Bool())` and `expr.logic_not(reg)` conditions convert as `reg != 0` /
+    `reg == 0` (they were rejected with an unclear parse error). Oracle:
+    exact branch enumeration, and Aer on the equivalent comparison form,
+    because qiskit-aer 0.18.4 evaluates the cast form inverted.
+  * PennyLane `ArvakDevice`: `postselect` raises a `DeviceError` naming it.
+* Out of scope for 3.0 (unchanged): loops, `switch`, `&&`/`||`, classical
+  variables and arithmetic; Qrisp Jasp control flow; feed-forward through the
+  HAL QDMI adapter; conditional noise in Stim export; IBM hardware runs (a
+  payload unit test only).
