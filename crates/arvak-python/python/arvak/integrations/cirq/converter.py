@@ -6,7 +6,8 @@ using OpenQASM as an interchange format.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Sequence
 
 # Shared QASM 2.0 ↔ 3.0 helpers now live in integrations/_qasm.py; the
 # underscore aliases stay importable from here for existing callers.
@@ -17,8 +18,34 @@ if TYPE_CHECKING:
     import cirq
     import arvak
 
+# Significant digits for angles in the emitted OpenQASM. Cirq's default
+# (10) loses ~1e-10 per rotation, which accumulates in deep circuits and
+# breaks 1e-12-level unitary round-trips; 15 is the float64 limit.
+QASM_PRECISION = 15
 
-def cirq_to_arvak(circuit: 'cirq.Circuit') -> 'arvak.Circuit':
+
+_BARRIER_RE = re.compile(r'^\s*(barrier|delay)\b[^;]*;\s*$')
+
+
+def _strip_barriers(qasm: str) -> str:
+    """Drop ``barrier`` and ``delay`` statements: Cirq's QASM 2.0
+    importer rejects both. They are identities on the ideal circuit, so
+    dropping them preserves the unitary and the measurement statistics
+    (only scheduling hints are lost)."""
+    return '\n'.join(l for l in qasm.splitlines() if not _BARRIER_RE.match(l))
+
+
+_U2_RE = re.compile(r'^(\s*)u2\(([^;]*?)\)(\s)', re.M)
+
+
+def _rewrite_legacy_gates(qasm: str) -> str:
+    """Rewrite qelib1 gates that ``cirq.qasm`` emits but Arvak's QASM 3
+    parser does not know: ``u2(phi, lam) == u3(pi/2, phi, lam)``."""
+    return _U2_RE.sub(r'\1u3(pi/2,\2)\3', qasm)
+
+
+def cirq_to_arvak(circuit: 'cirq.AbstractCircuit',
+                  qubits: 'Sequence[cirq.Qid] | None' = None) -> 'arvak.Circuit':
     """Convert a Cirq Circuit to Arvak Circuit.
 
     This function uses OpenQASM as an interchange format:
@@ -26,7 +53,11 @@ def cirq_to_arvak(circuit: 'cirq.Circuit') -> 'arvak.Circuit':
     2. Import QASM into Arvak
 
     Args:
-        circuit: Cirq Circuit instance
+        circuit: Cirq Circuit instance (all parameters resolved).
+        qubits: Optional explicit qubit order. Qubit ``qubits[i]`` becomes
+            Arvak qubit ``i``; idle qubits listed here are kept, so the
+            Arvak circuit has exactly ``len(qubits)`` qubits. Defaults to
+            ``sorted(circuit.all_qubits())`` (idle qubits are dropped).
 
     Returns:
         Arvak Circuit instance
@@ -56,8 +87,28 @@ def cirq_to_arvak(circuit: 'cirq.Circuit') -> 'arvak.Circuit':
 
     # Convert Cirq circuit to OpenQASM 2.0, then up-convert to 3.0
     # (Arvak's parser only supports QASM 3.0 declaration syntax)
-    qasm2_str = cirq.qasm(circuit)
-    qasm3_str = _qasm2_to_qasm3(qasm2_str)
+    if cirq.is_parameterized(circuit):
+        missing = sorted(cirq.parameter_names(circuit))
+        raise ValueError(
+            f"Circuit has unresolved parameters {missing}; resolve them "
+            "with cirq.resolve_parameters(circuit, {...}) before converting."
+        )
+    if not isinstance(circuit, cirq.Circuit):
+        circuit = cirq.Circuit(circuit)
+    if qubits is None:
+        qubit_order = sorted(circuit.all_qubits())
+    else:
+        qubit_order = list(qubits)
+        if len(set(qubit_order)) != len(qubit_order):
+            raise ValueError("qubits contains duplicates")
+        missing_q = circuit.all_qubits() - set(qubit_order)
+        if missing_q:
+            raise ValueError(
+                f"qubits does not cover circuit qubits {sorted(missing_q)}"
+            )
+    qasm2_str = circuit.to_qasm(precision=QASM_PRECISION,
+                                qubit_order=qubit_order)
+    qasm3_str = _rewrite_legacy_gates(_qasm2_to_qasm3(qasm2_str))
 
     # Import into Arvak
     arvak_circuit = arvak.from_qasm(qasm3_str)
@@ -65,7 +116,8 @@ def cirq_to_arvak(circuit: 'cirq.Circuit') -> 'arvak.Circuit':
     return arvak_circuit
 
 
-def arvak_to_cirq(circuit: 'arvak.Circuit') -> 'cirq.Circuit':
+def arvak_to_cirq(circuit: 'arvak.Circuit',
+                  qubits: 'Sequence[cirq.Qid] | None' = None) -> 'cirq.Circuit':
     """Convert Arvak Circuit to Cirq Circuit.
 
     This function uses OpenQASM as an interchange format:
@@ -75,9 +127,14 @@ def arvak_to_cirq(circuit: 'arvak.Circuit') -> 'cirq.Circuit':
 
     Args:
         circuit: Arvak Circuit instance
+        qubits: Optional target qubits; Arvak qubit ``i`` becomes
+            ``qubits[i]``. Defaults to ``cirq.NamedQubit('q_i')``.
+            Pass the same list given to :func:`cirq_to_arvak` to get the
+            original qubits back after a round trip.
 
     Returns:
-        Cirq Circuit instance
+        Cirq Circuit instance. Measurements are keyed per classical bit
+        (``'c_0'``, ``'c_1'``, ...).
 
     Raises:
         ImportError: If cirq is not installed
@@ -110,9 +167,26 @@ def arvak_to_cirq(circuit: 'arvak.Circuit') -> 'cirq.Circuit':
 
     # Export Arvak circuit to OpenQASM 3.0, then down-convert to 2.0
     qasm3_str = arvak.to_qasm(circuit)
-    qasm2_str = _qasm3_to_qasm2(qasm3_str)
+    qasm2_str = _strip_barriers(_qasm3_to_qasm2(qasm3_str))
 
     # Import into Cirq
     cirq_circuit = circuit_from_qasm(qasm2_str)
+    # Custom gate definitions (e.g. Arvak's ``prx``) import as
+    # parameterised CircuitOperations, on which cirq.unitary fails to
+    # resolve symbolic sub-expressions like ``rz(-p1)``. Inline them.
+    cirq_circuit = cirq.unroll_circuit_op(cirq_circuit, deep=True,
+                                          tags_to_check=None)
+
+    if qubits is not None:
+        qubits = list(qubits)
+        if len(qubits) < circuit.num_qubits:
+            raise ValueError(
+                f"qubits has {len(qubits)} entries but the Arvak circuit "
+                f"has {circuit.num_qubits} qubits"
+            )
+        mapping = {cirq.NamedQubit(f'q_{i}'): q for i, q in enumerate(qubits)}
+        cirq_circuit = cirq_circuit.transform_qubits(
+            lambda q: mapping.get(q, q)
+        )
 
     return cirq_circuit

@@ -16,12 +16,10 @@ environment exactly like the Qiskit / Qrisp / PennyLane integrations.
 from __future__ import annotations
 
 import re
-from typing import Optional, Sequence, TYPE_CHECKING
+from typing import Optional, Sequence
 
 import cirq
-
-if TYPE_CHECKING:
-    import numpy as np
+import numpy as np
 
 
 class ArvakSampler(cirq.Sampler):
@@ -31,6 +29,14 @@ class ArvakSampler(cirq.Sampler):
         backend_name: Arvak backend name from ``arvak.list_backends()``
             (default: ``'sim'``). Construction is cheap and credential-free;
             hardware backends resolve lazily on first run.
+        seed: Optional seed (int, ``np.random.Generator``,
+            ``np.random.RandomState`` or ``None``)
+            for the shot-order shuffle. Arvak backends report aggregated
+            counts; the sampler expands them into per-shot rows in a
+            random order (like ``cirq.Simulator``) so that consumers which
+            look at shot order — running averages, batching — see
+            exchangeable samples. Measurement *statistics* come from the
+            backend and are not affected by this seed.
 
     Example:
         >>> from arvak.integrations.cirq import ArvakSampler
@@ -48,10 +54,15 @@ class ArvakSampler(cirq.Sampler):
         >>> print(result.histogram(key='result'))
     """
 
-    def __init__(self, backend_name: str = 'sim'):
+    def __init__(self, backend_name: str = 'sim',
+                 seed: 'int | np.random.RandomState | np.random.Generator | None' = None):
         self.backend_name = backend_name
         self.name = f'arvak_{backend_name}'
         self._native_backend = None
+        if isinstance(seed, (np.random.RandomState, np.random.Generator)):
+            self._prng = seed
+        else:
+            self._prng = np.random.default_rng(seed)
 
     @property
     def _native(self):
@@ -70,19 +81,86 @@ class ArvakSampler(cirq.Sampler):
             program: Cirq circuit to execute. All measurements must be
                 terminal.
             params: Parameters to sweep over (``None`` for none).
-            repetitions: Number of shots per resolver.
+            repetitions: Number of shots per resolver (``>= 0``).
 
         Returns:
             List of ``cirq.ResultDict``, one per resolver.
+
+        Raises:
+            ValueError: on negative repetitions, unresolved symbols,
+                non-terminal or missing measurements.
         """
+        if isinstance(repetitions, bool) or not isinstance(
+                repetitions, (int, np.integer)):
+            raise TypeError(
+                f"repetitions must be an int, got {type(repetitions).__name__}"
+            )
+        if repetitions < 0:
+            raise ValueError(
+                f"repetitions must be >= 0, got {repetitions}"
+            )
         results = []
         for resolver in cirq.to_resolvers(params):
             resolved = cirq.resolve_parameters(program, resolver)
-            measurements = self._sample(resolved, repetitions)
+            if cirq.is_parameterized(resolved):
+                missing = sorted(cirq.parameter_names(resolved))
+                raise ValueError(
+                    f"Circuit has unresolved parameters {missing}; pass "
+                    "values via params=... (e.g. cirq.ParamResolver)."
+                )
+            measurements = self._sample(resolved, int(repetitions))
             results.append(
                 cirq.ResultDict(params=resolver, measurements=measurements)
             )
         return results
+
+    @staticmethod
+    def _strip_measurements(program: 'cirq.AbstractCircuit'):
+        """Flatten sub-circuits and collect measurement metadata.
+
+        Returns ``(circuit, key_qubits, key_invert)`` where ``circuit`` has
+        every ``invert_mask`` removed from its measurement gates.
+        ``cirq.qasm`` emits an inverted measurement as ``x; measure; x``,
+        which relies on mid-circuit measurement semantics that not every
+        Arvak backend honours — the inversion is instead applied
+        classically to the returned bits, which is exactly equivalent.
+        """
+        flat = cirq.unroll_circuit_op(
+            cirq.Circuit(program) if not isinstance(program, cirq.Circuit)
+            else program,
+            deep=True, tags_to_check=None,
+        )
+        key_qubits: dict[str, tuple] = {}
+        key_invert: dict[str, 'np.ndarray'] = {}
+
+        def strip(op: 'cirq.Operation') -> 'cirq.Operation':
+            gate = op.gate
+            if not isinstance(gate, cirq.MeasurementGate):
+                if cirq.is_measurement(op):
+                    raise ValueError(
+                        f"Unsupported measurement operation {op!r}; only "
+                        "cirq.measure / cirq.MeasurementGate is supported."
+                    )
+                return op
+            key = gate.key
+            if key in key_qubits:
+                raise ValueError(
+                    f"Duplicate measurement key {key!r} is not supported."
+                )
+            key_qubits[key] = tuple(op.qubits)
+            key_invert[key] = np.array(
+                gate.full_invert_mask(), dtype=np.int8
+            )
+            plain = cirq.MeasurementGate(
+                num_qubits=gate.num_qubits(),
+                key=gate.mkey,
+                qid_shape=cirq.qid_shape(gate),
+                confusion_map=gate.confusion_map or None,
+            )
+            return plain.on(*op.qubits)
+
+        stripped = flat.map_operations(strip)
+        return stripped, key_qubits, key_invert
 
     def _sample(self, program: 'cirq.AbstractCircuit',
                 repetitions: int) -> dict[str, 'np.ndarray']:
@@ -94,32 +172,34 @@ class ArvakSampler(cirq.Sampler):
         order, bit 0 rightmost — which are mapped back to each key's
         qubits by parsing the emitted ``measure`` statements.
         """
-        import numpy as np
         from .._qasm import qasm2_to_qasm3
+        from .converter import QASM_PRECISION
 
-        if not program.are_all_measurements_terminal():
+        program, key_qubits, key_invert = self._strip_measurements(program)
+        if (not program.are_all_measurements_terminal()
+                or any(cirq.control_keys(op)
+                       for op in program.all_operations())):
             raise ValueError(
                 "ArvakSampler only supports terminal measurements; "
-                "mid-circuit measurement is not supported."
+                "mid-circuit measurement and classically controlled "
+                "operations are not supported."
             )
-
-        # key → measured qubits, in the measurement gate's qubit order
-        key_qubits: dict[str, tuple] = {}
-        for op in program.all_operations():
-            if cirq.is_measurement(op):
-                key = cirq.measurement_key_name(op)
-                if key in key_qubits:
-                    raise ValueError(
-                        f"Duplicate measurement key {key!r} is not supported."
-                    )
-                key_qubits[key] = tuple(op.qubits)
         if not key_qubits:
             raise ValueError(
                 "Circuit has no measurements — add cirq.measure(...) "
                 "before sampling."
             )
 
-        qasm2 = cirq.qasm(program)
+        if repetitions == 0:
+            return {
+                key: np.zeros((0, len(qs)), dtype=np.int8)
+                for key, qs in key_qubits.items()
+            }
+
+        # cirq.qasm indexes qubits in sorted order
+        ordered_qubits = sorted(program.all_qubits())
+        qasm2 = program.to_qasm(precision=QASM_PRECISION,
+                                qubit_order=ordered_qubits)
 
         # Global classical-bit index for each measured QASM qubit index.
         # cirq.qasm declares one creg per measurement key; Arvak's counts
@@ -142,22 +222,25 @@ class ArvakSampler(cirq.Sampler):
 
         result = self._native.run(qasm2_to_qasm3(qasm2), repetitions)
 
-        # cirq.qasm indexes qubits in sorted order
-        qubit_index = {q: i for i, q in enumerate(sorted(program.all_qubits()))}
+        qubit_index = {q: i for i, q in enumerate(ordered_qubits)}
+        counts = [(bs.replace(' ', '').zfill(total_clbits), int(n))
+                  for bs, n in result.counts.items() if int(n) > 0]
+        weights = np.array([n for _, n in counts], dtype=np.int64)
+        shots = int(weights.sum())
+        perm = self._prng.permutation(shots)
 
-        rows: dict[str, list] = {key: [] for key in key_qubits}
-        for bitstring, count in result.counts.items():
-            bs = bitstring.zfill(total_clbits)
-            for key, qubits in key_qubits.items():
-                bits = [
-                    int(bs[-1 - qubit_to_clbit[qubit_index[q]]])
-                    for q in qubits
-                ]
-                rows[key].extend([bits] * count)
-
-        return {
-            key: np.array(r, dtype=np.uint8) for key, r in rows.items()
-        }
+        measurements: dict[str, np.ndarray] = {}
+        for key, qubits in key_qubits.items():
+            # String index of each of this key's bits, in key qubit order.
+            cols = [total_clbits - 1 - qubit_to_clbit[qubit_index[q]]
+                    for q in qubits]
+            table = np.array(
+                [[int(bs[c]) for c in cols] for bs, _ in counts],
+                dtype=np.int8,
+            ).reshape(len(counts), len(qubits))
+            rows = np.repeat(table, weights, axis=0)[perm]
+            measurements[key] = rows ^ key_invert[key]
+        return measurements
 
     def __repr__(self) -> str:
         return f"<ArvakSampler('{self.name}')>"
