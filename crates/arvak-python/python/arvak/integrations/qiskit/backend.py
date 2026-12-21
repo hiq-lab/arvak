@@ -10,6 +10,7 @@ classes (e.g. ``ArvakIBMBackend``) were removed in 2.0; use
 ``ArvakProvider().get_backend("ibm_marrakesh")`` and friends.
 """
 
+import numbers
 from typing import Optional
 
 
@@ -48,84 +49,6 @@ class ArvakJobCancelledError(ArvakJobError):
 class ArvakTimeoutError(ArvakError):
     """Polling for job result timed out."""
 
-
-# ---------------------------------------------------------------------------
-# HAL contract data structures
-# ---------------------------------------------------------------------------
-
-from dataclasses import dataclass as _dataclass, field as _field
-
-
-@_dataclass
-class HalValidationResult:
-    """Pre-submission circuit validation result (HAL DEBT-01 fix).
-
-    Usage::
-
-        result = backend.validate(circuits, shots=1024)
-        result.raise_if_invalid()  # raises ArvakValidationError if invalid
-    """
-
-    valid: bool
-    errors: list = _field(default_factory=list)
-
-    def __bool__(self) -> bool:
-        return self.valid
-
-    def raise_if_invalid(self) -> None:
-        """Raise ArvakValidationError with all error messages if not valid."""
-        if not self.valid:
-            bullet_list = "\n".join(f"  - {e}" for e in self.errors)
-            raise ArvakValidationError(
-                f"Circuit validation failed:\n{bullet_list}"
-            )
-
-
-@_dataclass
-class HalAvailability:
-    """Backend availability status (HAL DEBT-05 fix).
-
-    Usage::
-
-        avail = backend.availability()
-        avail.raise_if_unavailable()  # raises ArvakBackendUnavailableError
-    """
-
-    online: bool
-    queue_depth: int = 0
-    estimated_wait_s: Optional[int] = None
-    status_message: str = ""
-
-    def __bool__(self) -> bool:
-        return self.online
-
-    def raise_if_unavailable(self) -> None:
-        """Raise ArvakBackendUnavailableError if the backend is not online."""
-        if not self.online:
-            raise ArvakBackendUnavailableError(
-                f"Backend unavailable: {self.status_message}"
-            )
-
-
-# AQT Arnica cloud API constants
-_AQT_API_BASE = "https://arnica.aqt.eu/api/v1"
-
-# IonQ API constants
-_IONQ_API_BASE = "https://api.ionq.co/v0.4"
-
-# Quantinuum API constants
-_QUANTINUUM_API_BASE = "https://qapi.quantinuum.com/v1"
-
-# IBM Cloud API constants
-_IBM_IAM_URL = "https://iam.cloud.ibm.com/identity/token"
-_IBM_API_ENDPOINT = "https://quantum.cloud.ibm.com/api"
-_IBM_EU_API_ENDPOINT = "https://eu-de.quantum-computing.cloud.ibm.com"
-_IBM_API_VERSION = "2026-02-01"
-_USER_AGENT = "arvak/1.8.0 (quantum-sdk; +https://arvak.io)"
-
-# Scaleway QaaS API constants
-_SCALEWAY_API_BASE = "https://api.scaleway.com/qaas/v1alpha1"
-_SCALEWAY_USER_AGENT = "arvak/1.8.0 (quantum-sdk; +https://arvak.io)"
 
 # ---------------------------------------------------------------------------
 # IQM hardware coupling maps (from calibration data, 2026-02-19)
@@ -375,6 +298,10 @@ class ArvakProvider:
         Raises:
             ValueError: If backend name is unknown or credentials missing
         """
+        # The local simulator reports ``backend.name == 'simulator'``; accept
+        # it so ``get_backend(backend.name)`` round-trips.
+        if name == 'simulator':
+            name = 'sim'
         backends = self.backends(name=name)
         if not backends:
             available = list(self._backends.keys()) + [
@@ -676,8 +603,10 @@ class ArvakBackend:
         circuits = list(circuits)
         if shots is None:
             shots = 1024
-        if isinstance(shots, bool) or not isinstance(shots, int) or shots < 1:
+        if (isinstance(shots, bool) or not isinstance(shots, numbers.Integral)
+                or shots < 1):
             raise ValueError(f"shots must be a positive integer, got {shots!r}")
+        shots = int(shots)  # numpy integers are accepted, as in Qiskit
 
         parameters = options.get('parameters')  # forwarded to HAL submit()
 

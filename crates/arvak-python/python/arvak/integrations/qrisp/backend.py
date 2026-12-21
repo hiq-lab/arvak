@@ -33,6 +33,7 @@ the Qiskit integration (``IQM_TOKEN``, ``SCALEWAY_SECRET_KEY`` /
 
 from __future__ import annotations
 
+import numbers
 import os
 import uuid
 import warnings
@@ -91,11 +92,11 @@ def _resolve_backend_name(name: str) -> str:
 def _validate_shots(shots) -> int | None:
     if shots is None:
         return None
-    if isinstance(shots, bool) or not isinstance(shots, int):
+    if isinstance(shots, bool) or not isinstance(shots, numbers.Integral):
         raise TypeError(f"'shots' must be a positive integer, got {type(shots).__name__!r}")
     if shots <= 0:
         raise ValueError(f"'shots' must be a positive integer, got {shots!r}")
-    return shots
+    return int(shots)  # numpy integers are accepted
 
 
 class ArvakCounts(dict, _MeasurementResult):
