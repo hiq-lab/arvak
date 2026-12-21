@@ -244,7 +244,7 @@ jobs:
   python-bindings:
     name: Python Bindings
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -270,7 +270,8 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          # 3.12: python-qecx (the QECX extra) requires Python >= 3.12.
+          python-version: '3.12'
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -281,22 +282,53 @@ jobs:
       - name: Build Python bindings
         run: cd crates/arvak-python && maturin build
 
-      - name: Test Python bindings
-        # Core binding tests + qiskit integration + doc snippets against
-        # the freshly built wheel. Framework tests without their extra
-        # installed (qrisp/cirq/pennylane) skip; nathan needs heavy extras
-        # and is excluded here.
+      - name: Install framework oracles
+        # Each framework's own simulator is the test oracle, so the
+        # frameworks are installed with the wheel (not skipped).
         run: |
-          pip install pytest qiskit qiskit_qasm3_import target/wheels/*.whl
-          pytest -q \
+          WHEEL=$(ls target/wheels/*.whl)
+          pip install "${WHEEL}[qiskit,cirq,pennylane,qrisp,qecx]" \
+            pytest pytest-xdist hypothesis sympy qiskit-aer qiskit_qasm3_import \
+            stim pymatching networkx
+
+      - name: Check that no oracle suite can skip silently
+        # The oracle/equivalence modules call pytest.importorskip at module
+        # level. Fail here, loudly, if any of their imports is missing
+        # instead of letting hundreds of tests skip.
+        run: |
+          python - <<'PY'
+          import importlib
+          mods = ["qiskit", "qiskit_aer", "cirq", "ply", "sympy", "pennylane",
+                  "qrisp", "qrisp.jasp", "hypothesis", "qecx", "stim",
+                  "pymatching", "networkx", "xdist"]
+          missing = []
+          for m in mods:
+              try:
+                  importlib.import_module(m)
+              except Exception as exc:  # noqa: BLE001
+                  missing.append(f"{m}: {exc!r}")
+          if missing:
+              raise SystemExit("oracle dependencies missing:\n  " + "\n  ".join(missing))
+          print("all oracle dependencies importable")
+          PY
+
+      - name: Test Python bindings
+        # Core binding tests, the core differential/regression suites and
+        # every framework integration (each against its own simulator).
+        # nathan needs heavy extras and is excluded here.
+        run: |
+          pytest -q -n auto \
             crates/arvak-python/tests/test_circuit.py \
             crates/arvak-python/tests/test_compile.py \
             crates/arvak-python/tests/test_run_sim.py \
             crates/arvak-python/tests/test_sim_bindings.py \
             crates/arvak-python/tests/test_doc_snippets.py \
             crates/arvak-python/tests/test_differential_qiskit.py \
+            crates/arvak-python/tests/test_core_differential.py \
+            crates/arvak-python/tests/test_core_regressions_3_0.py \
             crates/arvak-python/tests/integrations \
-            --ignore=crates/arvak-python/tests/integrations/test_nathan.py
+            --ignore=crates/arvak-python/tests/integrations/test_nathan.py \
+            -rs
 
   security:
     name: Security Audit
