@@ -494,3 +494,69 @@ Suggested parallelization: Phase 1 first (everything depends on it). Phases 2, 3
 * **Verification coverage** for k > 4 blocks is sampled (§7). The exact refsim harness (§13.1) is the authority.
 * **Qiskit register naming**: conditions survive, names do not. This is existing behaviour (`test_register_names_survive_roundtrip` xfail), unchanged here.
 * **IBM live execution** of emitted `if` is not testable here without credentials. It is covered by a payload unit test only, and that should be said in the release notes.
+
+## 18. Implementation notes and deviations (core implementation)
+
+Phases 1-5 (IR, QASM3, simulator + HAL gating, compiler, Python core) are
+implemented on this branch. Phase 6 (framework integrations other than the
+Qiskit if/else tests named in §13.2) and Phase 7 (release notes) are not part
+of the core change. Deviations from the text above, each with its reason:
+
+1. **Passes keep emptied blocks.** `map_blocks`/`route_block` never drop a
+   block, even when optimization empties both bodies (§5.1 said "re-applies
+   the outer instruction"; §3.2.5's drop applies to the builders only).
+   Reason: §7 relies on "no pass creates, deletes, merges or reorders blocks";
+   dropping a no-op block would make `VerifyCompilation`'s one-to-one block
+   comparison fail on correct compiles. The emitter writes an empty block as
+   `if (c[i]) {` / `}`, which the parser drops again.
+2. **Restore network = shorter of two exact networks.** Each body is closed
+   by the reversed routing SWAPs of that body or by
+   `CouplingMap::permutation_swaps` (token swapping, §6.2), whichever is
+   shorter; both are checked to reproduce the entry layout. Reason: on a
+   spanning tree, token swapping can need more SWAPs than simply undoing the
+   body's own SWAPs (a coupling edge that is not a tree edge becomes a long
+   tree path).
+3. **`Circuit::if_else` takes two closures**, and `if_then` covers the
+   one-armed case, instead of `Option<impl FnOnce>`. Reason: `None` for a
+   generic closure needs a type annotation at every call site.
+4. **`CircuitDag::has_control_flow` is an O(ops) scan**, not a cached flag.
+   Reason: `get_instruction_mut` can turn any node into a block, so a cached
+   flag could go stale; the scan is cheap relative to any pass.
+5. **The simulator adds `dynamic_circuits` / `mid_circuit_measurement` in
+   the sim adapter**, not in `Capabilities::simulator()`. Reason: DDSIM also
+   uses `Capabilities::simulator()` and cannot execute feed-forward (its
+   payload is OpenQASM 2); advertising the flag there made DDSIM accept
+   blocks (caught by its new validate test).
+6. **IR canonical form also inverts else-only bit conditions**
+   (`if (b == v) {} else { F }` → `if (b == !v) { F }`), so
+   `parse(emit(c))` is structurally identical to `c`.
+7. **Emitter indentation is 4 spaces** (the existing emitter's unit), not 2.
+8. **`for` loops and classical declarations** (`int`, `float`, `bool`,
+   `const`, `input`, `output`, `def`, `return`) are rejected at parse time
+   with `ParseError::Unsupported` naming the construct (previously `for`
+   failed in lowering and the others with "expected statement").
+9. **Python**: in addition to §10.2, `Circuit.if_else_blocks()` returns
+   read-only `arvak.IfElseOp` views (condition, `true_body`/`false_body` as
+   circuits of the same width, closure qubits/clbits). A condition on a
+   non-existent clbit raises `ValueError` like the other malformed
+   conditions. The builder, oracle and Qiskit-Aer differential tests live in
+   `tests/test_classical_if.py` (instead of `test_dynamic_circuits_oracle.py`
+   plus additions to `test_circuit.py`/`test_run_sim.py`).
+10. **Python oracle bound.** Each case's exact distribution is computed by a
+    branch-enumerating simulator for Qiskit circuits with `if_else`, which is
+    itself checked against Aer on every case; Arvak (uncompiled, compiled,
+    round trip) is compared sample-vs-exact with
+    `TVD <= max(0.02, 4 * 0.5 * sqrt(K / shots))` (20k shots uncompiled,
+    8k compiled), and deterministic outcomes must take every shot. Reason:
+    a fixed 0.02 between two sampled histograms is not a sound bound for
+    larger supports.
+11. **Adapters.** Every adapter's `validate()` calls
+    `check_dynamic_circuits` first. Only IQM's payload builder needed a new
+    explicit `IfElse` arm; AQT, IonQ and Quandela already reject unknown
+    instruction kinds in a catch-all arm.
+12. **`VerifyCompilation` failures** are reported as
+    `CompileError::PassFailed` with the branch assignment in the reason (no
+    new error variant).
+13. **Not done here (open):** `arvak-eval` gate counting does not recurse
+    into bodies; the dashboard DTO renders a block as one operation labelled
+    with its condition and body sizes (no nested operation lists).
