@@ -336,18 +336,48 @@ class TestPennyLaneToArvakUnitary:
         ref = unitary_tape([qml.RX(0.3, 0), qml.CRY(1.1, [0, 1])])
         assert equal_up_to_phase(tape_matrix(ref, [0, 1]), arvak_matrix(c))
 
-    def test_conditional_is_deferred(self):
-        tape = unitary_tape([])
+    def test_conditional_is_native(self):
+        """Replaces test_conditional_is_deferred (its premise, that qml.cond
+        must be deferred onto quantum control, no longer holds): the
+        conditional becomes an if block, no extra wire is added, and the
+        distribution equals default.qubit exactly (deterministic pairs)."""
         with qml.queuing.AnnotatedQueue() as q:
             qml.Hadamard(0)
             m = qml.measure(0)
             qml.cond(m, qml.PauliX)(1)
         tape = qml.tape.QuantumScript.from_queue(q)
         c = pennylane_to_arvak(tape)
-        # deferred: the conditional X became a CNOT, no mid-circuit bit left
-        assert "cx" in arvak.to_qasm(c)
-        counts = arvak.run_sim(c, 2000)
-        assert set(counts) <= {"00", "11"}
+        assert c.has_control_flow()
+        assert c.num_qubits == 2  # no deferral wire
+        assert "cx" not in arvak.to_qasm(c)
+        counts = arvak.run_sim(c, 4000)
+        # c[2] is the mid-circuit bit; q0 == q1 == mid-circuit outcome.
+        assert set(counts) <= {"000", "111"}
+        assert min(counts.get("000", 0), counts.get("111", 0)) > 1700
+
+    def test_conditional_many_measurements_falls_back_to_deferral(self):
+        """A condition on more than MAX_CONDITION_MEASUREMENTS measurements
+        still takes the deferral path, and it stays correct."""
+        from arvak.integrations.pennylane._qasm3 import MAX_CONDITION_MEASUREMENTS
+
+        k = MAX_CONDITION_MEASUREMENTS + 1
+        with qml.queuing.AnnotatedQueue() as q:
+            for w in range(k):
+                qml.PauliX(w)
+            ms = [qml.measure(w) for w in range(k)]
+            parity = ms[0]
+            for m in ms[1:]:
+                parity = parity + m
+            qml.cond(parity == k, qml.PauliX)(k)
+        tape = qml.tape.QuantumScript.from_queue(q)
+        c = pennylane_to_arvak(tape)
+        assert not c.has_control_flow()
+        # deferred: no mid-circuit clbits, only the terminal ones
+        assert c.num_clbits == c.num_qubits
+        counts = arvak.run_sim(c, 200)
+        (key,) = counts
+        # every data qubit (and the target) reads 1
+        assert key[-(k + 1):] == "1" * (k + 1)
 
     def test_wire_labels_keep_idle_wires(self):
         tape = unitary_tape([qml.PauliX(2)])

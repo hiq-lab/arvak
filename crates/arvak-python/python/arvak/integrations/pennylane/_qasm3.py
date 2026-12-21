@@ -12,6 +12,15 @@ an exact Arvak counterpart. Wires are mapped by position in ``wire_order``
 (default: ``tape.wires``), so non-integer and non-contiguous wire labels
 work. Qubit ``wire_order[i]`` is ``q[i]`` and its terminal measurement goes
 to ``c[i]``; mid-circuit measurements use the classical bits after that.
+
+Classically conditioned operations (``qml.cond``) become OpenQASM 3 ``if``
+blocks: the condition's ``MeasurementValue`` is tabulated over every
+outcome of the (at most :data:`MAX_CONDITION_MEASUREMENTS`) mid-circuit
+measurements it reads, and each satisfying outcome becomes a register
+condition over their classical bits. The blocks of one ``Conditional`` are
+mutually exclusive and contain no measurements, so their sequence is
+exactly the conditional operation. Use :func:`conditional_is_native` to
+decide whether a tape needs ``qml.defer_measurements`` instead.
 """
 
 from __future__ import annotations
@@ -65,6 +74,11 @@ NATIVE_GATES: dict[str, tuple[str, int]] = {
 # Arvak IR).
 EXECUTION_EXCLUDED = frozenset({"CRX", "CRY", "IsingXX", "IsingYY", "IsingZZ", "ECR"})
 
+#: A ``qml.cond`` reading more mid-circuit measurements than this is not
+#: exported as if blocks (the condition is tabulated over all outcomes);
+#: callers fall back to ``qml.defer_measurements``.
+MAX_CONDITION_MEASUREMENTS = 6
+
 # Operations handled specially by the serializer (no gate line, or a
 # non-gate statement).
 _SPECIAL_OPS = frozenset({"Identity", "GlobalPhase", "Barrier", "Snapshot",
@@ -75,6 +89,8 @@ def is_native(op: qml.operation.Operator, exclude=frozenset()) -> bool:
     """True if ``op`` serializes directly (no decomposition needed)."""
     if isinstance(op, qml.ops.MidMeasure):
         return True
+    if isinstance(op, qml.ops.Conditional):
+        return is_native(op.base, exclude)
     if op.name in exclude:
         return False
     return op.name in NATIVE_GATES or op.name in _SPECIAL_OPS
@@ -98,6 +114,28 @@ def decompose_to_native(tape, name: str = "arvak", exclude=frozenset()):
         skip_initial_state_prep=False,
         name=name,
     )
+
+
+def conditional_is_native(op) -> bool:
+    """True if a ``qml.cond`` operation can be exported as if blocks.
+
+    The condition must read at most :data:`MAX_CONDITION_MEASUREMENTS`
+    mid-circuit measurements and the conditioned operation must not be a
+    measurement.
+    """
+    base = op.base
+    while isinstance(base, qml.ops.Conditional):
+        if len(base.meas_val.measurements) > MAX_CONDITION_MEASUREMENTS:
+            return False
+        base = base.base
+    return (len(op.meas_val.measurements) <= MAX_CONDITION_MEASUREMENTS
+            and not isinstance(base, qml.ops.MidMeasure))
+
+
+def needs_deferral(tape) -> bool:
+    """True if ``tape`` has a conditional that cannot be exported natively."""
+    return any(isinstance(op, qml.ops.Conditional) and not conditional_is_native(op)
+               for op in tape.operations)
 
 
 def format_param(value) -> str:
@@ -126,8 +164,9 @@ def tape_to_qasm3(tape, wire_order=None, measure_all: bool = True) -> str:
 
     Raises:
         ValueError: For non-native operations, post-selected mid-circuit
-            measurements, classically conditioned operations or
-            non-concrete parameters.
+            measurements, conditionals on measurements outside the tape or
+            beyond :data:`MAX_CONDITION_MEASUREMENTS`, or non-concrete
+            parameters.
     """
     wires = qml.wires.Wires(wire_order if wire_order is not None else tape.wires)
     missing = [w for w in tape.wires if w not in wires]
@@ -139,11 +178,15 @@ def tape_to_qasm3(tape, wire_order=None, measure_all: bool = True) -> str:
         return f"q[{wires.index(w)}]"
 
     body: list[str] = []
-    num_mcms = 0
+    mcm_clbit: dict = {}
     for op in tape.operations:
-        body.extend(_op_lines(op, q, wires, n + num_mcms))
+        if isinstance(op, qml.ops.Conditional):
+            body.extend(_conditional_lines(op, q, wires, mcm_clbit))
+            continue
+        body.extend(_op_lines(op, q, wires, n + len(mcm_clbit)))
         if isinstance(op, qml.ops.MidMeasure):
-            num_mcms += 1
+            mcm_clbit[op] = n + len(mcm_clbit)
+    num_mcms = len(mcm_clbit)
 
     # Mid-circuit bits are numbered after the n terminal-measurement bits.
     num_clbits = n + num_mcms if (measure_all or num_mcms) else 0
@@ -184,11 +227,6 @@ def _op_lines(op, q: Callable, wires, next_clbit: int) -> list[str]:
             return []
         return ["barrier " + ", ".join(q(w) for w in targets) + ";"]
     if name not in NATIVE_GATES:
-        if isinstance(op, qml.ops.Conditional):
-            raise ValueError(
-                "Classically conditioned operations (qml.cond) are not "
-                "supported by Arvak's IR; apply qml.defer_measurements first."
-            )
         raise ValueError(
             f"Operation {name} is not native to Arvak; run "
             f"decompose_to_native() on the tape first."
@@ -202,3 +240,54 @@ def _op_lines(op, q: Callable, wires, next_clbit: int) -> list[str]:
         params = ", ".join(format_param(p) for p in op.data)
         return [f"{gate}({params}) {args};"]
     return [f"{gate} {args};"]
+
+
+def _conditional_lines(op, q: Callable, wires, mcm_clbit: dict) -> list[str]:
+    """If blocks for a ``qml.cond`` operation (see module docstring)."""
+    if not conditional_is_native(op):
+        raise ValueError(
+            f"Conditional {op} reads more than {MAX_CONDITION_MEASUREMENTS} "
+            "mid-circuit measurements or conditions a measurement; apply "
+            "qml.defer_measurements first."
+        )
+    mv = op.meas_val
+    try:
+        clbits = [mcm_clbit[m] for m in mv.measurements]
+    except KeyError as exc:
+        raise ValueError(
+            f"Conditional {op} reads a mid-circuit measurement that does not "
+            "precede it in the tape."
+        ) from exc
+    base = op.base
+    if isinstance(base, qml.ops.Conditional):
+        body = _conditional_lines(base, q, wires, mcm_clbit)
+    else:
+        body = _op_lines(base, q, wires, -1)
+    if not body:
+        return []
+    outcomes = [(tuple(int(b) for b in branch), bool(value))
+                for branch, value in mv.items()]
+    hits = [branch for branch, value in outcomes if value]
+    misses = [branch for branch, value in outcomes if not value]
+    if not hits:
+        return []
+    if not misses:
+        return list(body)
+    if len(clbits) == 1:
+        conds = [f"c[{clbits[0]}]" if hits[0][0] else f"!c[{clbits[0]}]"]
+    else:
+        reg = "c[{" + ", ".join(str(c) for c in clbits) + "}]"
+
+        def value(branch):
+            return sum(b << i for i, b in enumerate(branch))
+
+        if len(misses) == 1:
+            conds = [f"{reg} != {value(misses[0])}"]
+        else:
+            conds = [f"{reg} == {value(branch)}" for branch in hits]
+    out: list[str] = []
+    for cond in conds:
+        out.append(f"if ({cond}) {{")
+        out.extend("    " + line for line in body)
+        out.append("}")
+    return out

@@ -27,7 +27,8 @@ def pennylane_to_arvak(qnode_or_tape, *args, wire_labels=None, **kwargs) -> 'arv
 
     Wire ``tape.wires[i]`` (or ``wire_labels[i]``) becomes Arvak qubit
     ``i`` and is measured into clbit ``i``; mid-circuit measurements use
-    the clbits after those.
+    the clbits after those. ``qml.cond`` becomes Arvak if blocks on those
+    clbits.
 
     Args:
         qnode_or_tape: PennyLane QNode or QuantumTape instance
@@ -62,7 +63,7 @@ def pennylane_to_arvak(qnode_or_tape, *args, wire_labels=None, **kwargs) -> 'arv
         )
 
     import arvak
-    from ._qasm3 import decompose_to_native, tape_to_qasm3
+    from ._qasm3 import decompose_to_native, needs_deferral, tape_to_qasm3
 
     # Handle QNode - construct the tape with the provided arguments
     if isinstance(qnode_or_tape, qml.QNode):
@@ -71,10 +72,12 @@ def pennylane_to_arvak(qnode_or_tape, *args, wire_labels=None, **kwargs) -> 'arv
     else:
         tape = qnode_or_tape
 
-    # Classical feed-forward (qml.cond) has no Arvak IR equivalent: turn
-    # it into quantum control on extra wires first. Plain mid-circuit
-    # measurements and resets are exported natively.
-    if any(isinstance(op, qml.ops.Conditional) for op in tape.operations):
+    # Mid-circuit measurements, resets and classical feed-forward
+    # (qml.cond) are exported natively as measure / reset / if blocks. Only
+    # a conditional that reads more than MAX_CONDITION_MEASUREMENTS
+    # measurements (or conditions a measurement) is turned into quantum
+    # control on extra wires with qml.defer_measurements.
+    if needs_deferral(tape):
         (tape,), _ = qml.defer_measurements(tape)
 
     # Decompose to Arvak's native gate set (state preparation included);
@@ -274,19 +277,27 @@ def _parse_param(expr: str, parameters: dict | None = None) -> float:
 def _split_statements(qasm_str: str) -> list[str]:
     """Split QASM source into statements.
 
-    Comments are removed; a ``gate ... { ... }`` definition is one
-    statement even though its body contains semicolons.
+    Comments are removed; a ``gate ... { ... }`` definition and an
+    ``if (...) { ... } else { ... }`` block are one statement each even
+    though their bodies contain semicolons. Braces of a set index
+    (``c[{0, 2}]``) are not block braces.
     """
     text = re.sub(r'//[^\n]*', '', qasm_str)
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
-    stmts, buf, depth = [], [], 0
-    for ch in text:
+    stmts, buf, depth, square = [], [], 0, 0
+    for i, ch in enumerate(text):
         buf.append(ch)
-        if ch == '{':
+        if ch == '[':
+            square += 1
+        elif ch == ']':
+            square -= 1
+        elif square:
+            continue  # ``c[{0, 2}]`` set index: not a block brace
+        elif ch == '{':
             depth += 1
         elif ch == '}':
             depth -= 1
-            if depth == 0:
+            if depth == 0 and not re.match(r'\s*else\b', text[i + 1:]):
                 stmts.append(''.join(buf).strip())
                 buf = []
         elif ch == ';' and depth == 0:
@@ -331,16 +342,24 @@ def _split_call(stmt: str):
     return name, params, rest.strip()
 
 
-def _parse_qasm(qasm_str: str, parameters: dict | None = None):
+def _parse_qasm(qasm_str: str, parameters: dict | None = None, blocks=None):
     """Parse QASM into (num_wires, [(kind, name, params, wires), ...]).
 
-    ``kind`` is ``'gate'``, ``'barrier'``, ``'measure'``, ``'reset'`` or
-    ``'gphase'``.
+    ``kind`` is ``'gate'``, ``'barrier'``, ``'measure'``, ``'reset'``,
+    ``'gphase'`` or ``'if'``. For ``'measure'`` the params slot holds the
+    target clbit index (``[k]``, or ``[]`` without a target). An ``'if'``
+    op is ``('if', condition, (true_ops, false_ops), wires)`` where
+    ``condition`` is the ``arvak.Condition`` of the matching entry of
+    ``blocks`` (the circuit's ``if_else_blocks()``, in program order) and
+    the bodies are parsed from that block's body circuits.
     """
     table = _make_gate_table()
     qregs: dict[str, tuple[int, int]] = {}
+    cregs: dict[str, tuple[int, int]] = {}
     num_wires = 0
+    num_clbits = 0
     ops = []
+    block_iter = iter(blocks or ())
 
     def resolve(arg: str) -> list[int]:
         m = re.fullmatch(r'([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?', arg.strip())
@@ -361,8 +380,31 @@ def _parse_qasm(qasm_str: str, parameters: dict | None = None):
                 out.extend(resolve(a))
         return out
 
+    def resolve_clbits(arg: str) -> list[int]:
+        m = re.fullmatch(r'([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?', arg.strip())
+        if not m or m.group(1) not in cregs:
+            raise ValueError(f"Unknown classical operand {arg!r}")
+        start, size = cregs[m.group(1)]
+        if m.group(2) is None:
+            return list(range(start, start + size))
+        return [start + int(m.group(2))]
+
     for stmt in _split_statements(qasm_str):
-        if re.match(r'(OPENQASM|include|bit\b|bit\[|creg\b|opaque\b|delay\b|delay\[)', stmt):
+        m = re.fullmatch(r'bit\s*\[\s*(\d+)\s*\]\s*(\w+)', stmt) \
+            or re.fullmatch(r'creg\s+(?P<n2>\w+)\s*\[\s*(?P<s2>\d+)\s*\]', stmt) \
+            or re.fullmatch(r'bit\s+(?P<n3>\w+)', stmt)
+        if m:
+            groups = m.groupdict()
+            if groups.get('n3'):
+                name, size = groups['n3'], 1
+            elif groups.get('n2'):
+                name, size = groups['n2'], int(groups['s2'])
+            else:
+                size, name = int(m.group(1)), m.group(2)
+            cregs[name] = (num_clbits, size)
+            num_clbits += size
+            continue
+        if re.match(r'(OPENQASM|include|opaque\b|delay\b|delay\[|let\b)', stmt):
             continue
         m = re.fullmatch(r'qubit\s*\[\s*(\d+)\s*\]\s*(\w+)', stmt) \
             or re.fullmatch(r'qreg\s+(?P<n2>\w+)\s*\[\s*(?P<s2>\d+)\s*\]', stmt)
@@ -387,14 +429,45 @@ def _parse_qasm(qasm_str: str, parameters: dict | None = None):
                     f"QASM gate definition '{name}' has no PennyLane mapping"
                 )
             continue
-        if re.match(r'(if|for|while)\b', stmt):
-            raise ValueError(f"Classical control flow is not supported: {stmt!r}")
+        if re.match(r'if\s*\(', stmt):
+            block = next(block_iter, None)
+            if block is None:
+                raise ValueError(
+                    "Classical control flow in raw QASM text is not "
+                    "supported; if/else blocks convert from an Arvak "
+                    f"circuit via arvak_to_qfunc: {stmt!r}"
+                )
+            true_ops = _parse_circuit(block.true_body, parameters)
+            false_ops = _parse_circuit(block.false_body, parameters)
+            wires = sorted({w for body in (true_ops, false_ops)
+                            for w in _op_wires(body)})
+            ops.append(('if', block.condition, (true_ops, false_ops), wires))
+            continue
+        m = re.match(r'(for|while|switch)\b', stmt)
+        if m:
+            raise ValueError(
+                f"Classical control flow is not supported ({m.group(1)} "
+                f"loops / switch; if/else is): {stmt!r}"
+            )
         m = re.fullmatch(r'(.+?)\s*=\s*measure\s+(.+)', stmt) \
             or re.fullmatch(r'measure\s+(?P<q>.+?)\s*->\s*(?P<c>.+)', stmt)
         if m:
-            qargs = m.group(2) if m.re.pattern.startswith('(') else m.group('q')
-            for w in resolve_list(qargs):
-                ops.append(('measure', 'measure', [], [w]))
+            if m.re.pattern.startswith('('):
+                qargs, cargs = m.group(2), m.group(1)
+            else:
+                qargs, cargs = m.group('q'), m.group('c')
+            wires = resolve_list(qargs)
+            try:
+                clbits = resolve_clbits(cargs)
+            except ValueError:
+                clbits = []
+            if len(clbits) != len(wires):
+                # Lenient for hand-written QASM 2 (``measure b -> c`` with
+                # mismatched widths): the clbits are only needed to wire
+                # if conditions, which Arvak's emitter never mismatches.
+                clbits = [None] * len(wires)
+            for w, k in zip(wires, clbits):
+                ops.append(('measure', 'measure', [] if k is None else [k], [w]))
             continue
         if stmt.startswith('measure '):
             for w in resolve_list(stmt[len('measure '):]):
@@ -431,42 +504,137 @@ def _parse_qasm(qasm_str: str, parameters: dict | None = None):
     return num_wires, ops
 
 
+def _parse_circuit(circuit, parameters: dict | None = None):
+    """Parse an Arvak circuit (with its if/else blocks) into ops."""
+    import arvak
+
+    return _parse_qasm(arvak.to_qasm(circuit), parameters,
+                       blocks=list(circuit.if_else_blocks()))[1]
+
+
+def _op_wires(ops) -> set:
+    """Every wire touched by ``ops`` (recursively through if blocks)."""
+    wires: set = set()
+    for kind, _, _, op_wires in ops:
+        if kind != 'barrier':
+            wires.update(op_wires)
+    return wires
+
+
+def _condition_clbits(ops) -> set:
+    """Every clbit read by an if condition in ``ops`` (recursively)."""
+    clbits: set = set()
+    for kind, cond, params, _ in ops:
+        if kind == 'if':
+            clbits.update(cond.clbits)
+            for body in params:
+                clbits |= _condition_clbits(body)
+    return clbits
+
+
+def _condition_value(condition, latest: dict):
+    """PennyLane condition for an Arvak condition.
+
+    Returns ``True`` / ``False`` when it is static (it reads only clbits
+    that were never measured, which read 0) or a ``MeasurementValue``.
+    """
+    if condition.kind == 'bit':
+        pairs = [(condition.clbits[0], int(bool(condition.value)))]
+    else:
+        pairs = [(k, (condition.value >> i) & 1)
+                 for i, k in enumerate(condition.clbits)]
+    terms = []
+    for clbit, bit in pairs:
+        mv = latest.get(clbit)
+        if mv is None:
+            if bit:
+                return False
+            continue
+        terms.append((mv, bit))
+    if not terms:
+        return True
+    if len(terms) == 1:
+        mv, bit = terms[0]
+        return mv if bit else ~mv
+    total = sum(mv * (2 ** i) for i, (mv, _) in enumerate(terms))
+    return total == sum(bit << i for i, (_, bit) in enumerate(terms))
+
+
+def _and(a, b):
+    if a is None or a is True:
+        return b
+    if b is True:
+        return a
+    if a is False or b is False:
+        return False
+    return a & b
+
+
+def _not(a):
+    if isinstance(a, bool):
+        return not a
+    return ~a
+
+
 def _apply_qasm_to_pennylane(qasm_str: str, num_wires: int | None = None,
-                             parameters: dict | None = None):
+                             parameters: dict | None = None, blocks=None):
     """Queue the operations of a QASM program in the active PennyLane context.
 
     Gates map 1:1 to PennyLane operations. A measurement followed by any
-    later operation on the same qubit is a mid-circuit measurement and
-    becomes ``qml.measure``; ``reset`` becomes ``qml.measure(reset=True)``.
-    Terminal measurements are dropped — the caller chooses the PennyLane
+    later operation on the same qubit, or whose clbit a later if block
+    reads, is a mid-circuit measurement and becomes ``qml.measure``;
+    ``reset`` becomes ``qml.measure(reset=True)``. If blocks (``blocks`` is
+    the circuit's ``if_else_blocks()``) become ``qml.cond`` on those
+    measurement values; a clbit never measured reads 0. Terminal
+    measurements are dropped — the caller chooses the PennyLane
     measurement process. Raises ``ValueError`` for anything that cannot be
-    represented instead of silently dropping it.
+    represented (e.g. a measurement or reset inside an if block) instead
+    of silently dropping it.
     """
+    _, ops = _parse_qasm(qasm_str, parameters, blocks=blocks)
+    _apply_ops(ops, _make_gate_table(), latest={}, cond=None)
+
+
+def _apply_ops(ops, table, latest: dict, cond) -> None:
     import pennylane as qml
 
-    table = _make_gate_table()
-    _, ops = _parse_qasm(qasm_str, parameters)
-
-    # Index of the last operation touching each wire.
-    last_touch: dict[int, int] = {}
-    for i, (kind, _, _, wires) in enumerate(ops):
-        if kind == 'barrier':
-            continue
-        for w in wires:
-            last_touch[w] = i
-
     for i, (kind, name, params, wires) in enumerate(ops):
+        if cond is False:
+            return
         if kind == 'gate':
-            table[name][1](params, wires if len(wires) > 1 else wires[0])
+            def gate(name=name, params=params, wires=wires):
+                table[name][1](params, wires if len(wires) > 1 else wires[0])
+            if cond is None or cond is True:
+                gate()
+            else:
+                qml.cond(cond, gate)()
         elif kind == 'barrier':
-            qml.Barrier(wires=wires)
+            if cond is None:
+                qml.Barrier(wires=wires)
         elif kind == 'gphase':
-            qml.GlobalPhase(-params[0])
-        elif kind == 'reset':
-            qml.measure(wires[0], reset=True)
-        elif kind == 'measure':
-            if last_touch.get(wires[0], -1) > i:
-                qml.measure(wires[0])
+            if cond is None:
+                qml.GlobalPhase(-params[0])
+        elif kind in ('reset', 'measure'):
+            if cond is not None:
+                raise ValueError(
+                    f"A {kind} inside an if/else block cannot be converted "
+                    "to PennyLane (qml.cond cannot condition measurements)."
+                )
+            if kind == 'reset':
+                qml.measure(wires[0], reset=True)
+                continue
+            later = ops[i + 1:]
+            clbit = params[0] if params else None
+            if wires[0] in _op_wires(later) or (
+                    clbit is not None and clbit in _condition_clbits(later)):
+                mv = qml.measure(wires[0])
+                if clbit is not None:
+                    latest[clbit] = mv
+        elif kind == 'if':
+            value = _condition_value(name, latest)
+            true_ops, false_ops = params
+            _apply_ops(true_ops, table, latest, _and(cond, value))
+            _apply_ops(false_ops, table, latest, _and(cond, _not(value)))
 
 
 def arvak_to_qfunc(circuit: 'arvak.Circuit', parameters: dict | None = None):
@@ -475,7 +643,8 @@ def arvak_to_qfunc(circuit: 'arvak.Circuit', parameters: dict | None = None):
     The returned zero-argument callable queues the circuit's operations on
     wires ``0 .. num_qubits-1`` (Arvak qubit ``i`` → wire ``i``) and
     returns nothing, so it composes with ``qml.matrix``, ``qml.qnode`` and
-    other quantum functions.
+    other quantum functions. Mid-circuit measurements become
+    ``qml.measure`` and if/else blocks ``qml.cond`` on them.
 
     Args:
         circuit: Arvak Circuit instance.
@@ -485,13 +654,15 @@ def arvak_to_qfunc(circuit: 'arvak.Circuit', parameters: dict | None = None):
     import pennylane as qml
 
     qasm_str = arvak.to_qasm(circuit)
+    blocks = list(circuit.if_else_blocks())
     # Build once eagerly so conversion errors surface here, not at execution.
     with qml.queuing.AnnotatedQueue() as q:
-        _apply_qasm_to_pennylane(qasm_str, circuit.num_qubits, parameters)
-    has_mcm = any(isinstance(op, qml.ops.MidMeasure) for op in q.queue)
+        _apply_qasm_to_pennylane(qasm_str, circuit.num_qubits, parameters, blocks)
+    has_mcm = any(isinstance(op, (qml.ops.MidMeasure, qml.ops.Conditional))
+                  for op in q.queue)
 
     def qfunc():
-        _apply_qasm_to_pennylane(qasm_str, circuit.num_qubits, parameters)
+        _apply_qasm_to_pennylane(qasm_str, circuit.num_qubits, parameters, blocks)
 
     qfunc.num_wires = circuit.num_qubits
     qfunc.has_mid_circuit_measurements = has_mcm

@@ -49,7 +49,7 @@ from pennylane.measurements import (
 from pennylane.transforms import broadcast_expand, split_non_commuting
 from pennylane.transforms.core import TransformProgram
 
-from ._qasm3 import EXECUTION_EXCLUDED, decompose_to_native, tape_to_qasm3
+from ._qasm3 import EXECUTION_EXCLUDED, decompose_to_native, needs_deferral, tape_to_qasm3
 
 # Shots used when neither the tape nor the device specifies a count.
 # This is a sampling device — there is no analytic mode; "no shots"
@@ -124,6 +124,34 @@ def _is_supported_measurement(mp) -> bool:
     return isinstance(mp, _SAMPLE_MEASUREMENTS)
 
 
+@qml.transform
+def _mid_circuit_measurements(tape, native: bool = False, num_wires=None):
+    """Keep ``qml.measure`` / ``qml.cond`` native or defer them.
+
+    On a backend with dynamic circuits (``native``) the tape is passed
+    through unchanged and serialized with OpenQASM 3 ``measure`` / ``if``,
+    unless a terminal measurement reads a mid-circuit measurement value
+    (``qml.expval(m)``, ``qml.sample(m)``, ...), a measurement is
+    post-selected, or a conditional is not exportable
+    (:func:`needs_deferral`). Those cases, and every backend without
+    dynamic circuits, use ``qml.defer_measurements`` (extra wires).
+    """
+    has_mcm = any(isinstance(op, (qml.ops.MidMeasure, qml.ops.Conditional))
+                  for op in tape.operations)
+    if not has_mcm:
+        return [tape], lambda results: results[0]
+    keep = (
+        native
+        and all(getattr(m, 'mv', None) is None for m in tape.measurements)
+        and not any(isinstance(op, qml.ops.MidMeasure) and op.postselect is not None
+                    for op in tape.operations)
+        and not needs_deferral(tape)
+    )
+    if keep:
+        return [tape], lambda results: results[0]
+    return qml.defer_measurements(tape, allow_postselect=False, num_wires=num_wires)
+
+
 class ArvakDevice(Device):
     """Arvak device implementing PennyLane's modern Device interface.
 
@@ -176,14 +204,23 @@ class ArvakDevice(Device):
             self._native_backend = arvak.backend_for(self.backend_name)
         return self._native_backend
 
+    def _supports_dynamic_circuits(self) -> bool:
+        """True if the backend executes OpenQASM 3 feed-forward."""
+        try:
+            return 'dynamic_circuits' in self._native.capabilities().features
+        except Exception:  # noqa: BLE001 - e.g. missing credentials: defer
+            return False
+
     def preprocess(self, execution_config: Optional[ExecutionConfig] = None):
         """Transform program applied to every tape before ``execute``.
 
         1. validate wires against the device wires,
         2. give analytic tapes the default shot count (sampling device),
         3. reject measurements that cannot come from samples (``qml.state``),
-        4. defer mid-circuit measurements (Arvak's IR has no classical
-           feed-forward),
+        4. keep mid-circuit measurements and ``qml.cond`` native on
+           backends with dynamic circuits (``sim``), otherwise defer them
+           (see :func:`_mid_circuit_measurements`; ``mcm_method="deferred"``
+           always defers),
         5. expand parameter broadcasting into separate tapes,
         6. split non-commuting observables (Hamiltonians → several runs),
         7. diagonalize and reduce every measurement to one ``counts``
@@ -202,9 +239,10 @@ class ArvakDevice(Device):
             sample_measurements=_is_supported_measurement,
             name=self.name,
         )
+        mcm_method = getattr(getattr(config, 'mcm_config', None), 'mcm_method', None)
         program.add_transform(
-            qml.defer_measurements,
-            allow_postselect=False,
+            _mid_circuit_measurements,
+            native=mcm_method != 'deferred' and self._supports_dynamic_circuits(),
             num_wires=len(self.wires) if self.wires is not None else None,
         )
         program.add_transform(broadcast_expand)
@@ -248,12 +286,14 @@ class ArvakDevice(Device):
         result = self._native.run(qasm, int(shots))
 
         # Arvak bitstrings put c[0] rightmost (HAL contract); c[i] holds
-        # wire tape.wires[i]. PennyLane counts keys put the first wire
-        # leftmost — reverse.
+        # wire tape.wires[i]; native mid-circuit measurements use the bits
+        # after those. PennyLane counts keys put the first wire leftmost —
+        # reverse.
         n = len(tape.wires)
+        width = n + sum(isinstance(op, qml.ops.MidMeasure) for op in tape.operations)
         pl_counts: dict[str, int] = {}
         for bitstring, count in result.counts.items():
-            key = bitstring.zfill(n)[::-1][:n]
+            key = bitstring.replace(' ', '').zfill(width)[::-1][:n]
             pl_counts[key] = pl_counts.get(key, 0) + int(count)
 
         wire_order = list(tape.wires)
