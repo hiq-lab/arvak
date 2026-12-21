@@ -289,7 +289,7 @@ impl PyTrotterEvolution {
         let circuit = self.inner.first_order().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("Trotter synthesis failed: {e}"))
         })?;
-        Py::new(py, PyCircuit { inner: circuit })
+        Py::new(py, PyCircuit::wrap(circuit))
     }
 
     /// Synthesise a second-order (Suzuki-Trotter) circuit.
@@ -305,7 +305,7 @@ impl PyTrotterEvolution {
         let circuit = self.inner.second_order().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("Trotter synthesis failed: {e}"))
         })?;
-        Py::new(py, PyCircuit { inner: circuit })
+        Py::new(py, PyCircuit::wrap(circuit))
     }
 
     fn __repr__(&self) -> String {
@@ -369,7 +369,7 @@ impl PyQDriftEvolution {
         let circuit = result.map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("QDrift synthesis failed: {e}"))
         })?;
-        Py::new(py, PyCircuit { inner: circuit })
+        Py::new(py, PyCircuit::wrap(circuit))
     }
 
     fn __repr__(&self) -> String {

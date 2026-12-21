@@ -732,23 +732,75 @@ class TestParametersAndCustomGates:
             qc.append(obj, range(n))
         assert_equiv(roundtrip(qc), qc, type(obj).__name__)
 
-    @pytest.mark.xfail(strict=True, reason="core: QASM3 importer has no classical control flow (if/else)")
-    def test_if_else_converts(self):
-        qc = QuantumCircuit(2, 1)
+    @needs_aer
+    def test_if_else_converts(self, sim_backend):
+        """Formerly a strict xfail (no classical control flow in the core).
+        Strengthened from "does not raise" to Aer equivalence."""
+        qc = QuantumCircuit(2, 2)
         qc.h(0)
         qc.measure(0, 0)
         with qc.if_test((qc.clbits[0], 1)):
             qc.x(1)
-        qiskit_to_arvak(qc)
+        qc.measure(1, 1)
+        a = qiskit_to_arvak(qc)
+        assert a.has_control_flow()
+        exact = {"00": 0.5, "11": 0.5}
+        assert_dist_close(aer_counts(qc), exact, "if_else/aer")
+        assert_dist_close(arvak_run(sim_backend, qc), exact, "if_else/arvak")
+        assert_dist_close(dict(arvak.run_sim(a, SHOTS)), exact, "if_else/run_sim")
+        back = roundtrip(qc)
+        assert any(i.operation.name == "if_else" for i in back.data)
+        assert_dist_close(aer_counts(back), exact, "if_else/roundtrip")
 
-    def test_if_else_error_is_conversion_error(self):
-        qc = QuantumCircuit(2, 1)
+    @needs_aer
+    def test_if_else_with_nonnative_body_converts(self, sim_backend):
+        """Replaces test_if_else_error_is_conversion_error (its premise, that
+        if/else is unsupported, no longer holds): the same circuit, with a
+        non-native ``cs`` inside the block that the importer lowers inside
+        the body, must now match Aer."""
+        qc = QuantumCircuit(2, 2)
+        qc.h(0)
+        qc.h(1)
         qc.measure(0, 0)
         with qc.if_test((qc.clbits[0], 1)) as else_:
             qc.cs(0, 1)  # non-native inside the block: lowering recurses
+            qc.h(1)
         with else_:
             qc.x(1)
-        with pytest.raises(QiskitConversionError):
+            qc.h(1)
+        qc.measure(1, 1)
+        a = qiskit_to_arvak(qc)
+        assert a.has_control_flow()
+        exact = normalize(aer_counts(qc, shots=200_000))
+        assert_dist_close(arvak_run(sim_backend, qc), exact, "cs-in-body/arvak")
+        assert_dist_close(aer_counts(roundtrip(qc)), exact, "cs-in-body/roundtrip")
+
+    @pytest.mark.parametrize("construct", ["while_loop", "for_loop", "switch_case", "logic_and"])
+    def test_unsupported_control_flow_is_conversion_error(self, construct):
+        """The error contract of the replaced test is kept for every
+        construct outside the supported subset."""
+        qc = QuantumCircuit(2, 2)
+        qc.measure(0, 0)
+        qc.measure(1, 1)
+        if construct == "while_loop":
+            with qc.while_loop((qc.clbits[0], 1)):
+                qc.x(0)
+                qc.measure(0, 0)
+        elif construct == "for_loop":
+            with qc.for_loop(range(2)):
+                qc.x(0)
+        elif construct == "switch_case":
+            with qc.switch(qc.cregs[0]) as case:
+                with case(0):
+                    qc.x(0)
+                with case(case.DEFAULT):
+                    qc.z(0)
+        else:
+            from qiskit.circuit.classical import expr
+
+            with qc.if_test(expr.logic_and(qc.clbits[0], qc.clbits[1])):
+                qc.x(0)
+        with pytest.raises(QiskitConversionError, match="nsupported"):
             qiskit_to_arvak(qc)
 
 

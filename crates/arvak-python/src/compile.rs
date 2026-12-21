@@ -61,7 +61,7 @@ pub fn compile(
     optimization_level: u8,
 ) -> PyResult<PyCircuit> {
     let (inner, _) = run_pipeline(circuit, coupling_map, basis_gates, optimization_level)?;
-    Ok(PyCircuit { inner })
+    Ok(PyCircuit::wrap(inner))
 }
 
 /// Compile a circuit and also return the qubit layouts.
@@ -92,7 +92,7 @@ pub fn compile_with_layout(
 ) -> PyResult<(PyCircuit, Option<PyLayout>, Option<PyLayout>)> {
     let (inner, props) = run_pipeline(circuit, coupling_map, basis_gates, optimization_level)?;
     Ok((
-        PyCircuit { inner },
+        PyCircuit::wrap(inner),
         props.initial_layout.map(|l| PyLayout { inner: l }),
         props.layout.map(|l| PyLayout { inner: l }),
     ))

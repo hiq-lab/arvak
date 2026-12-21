@@ -35,6 +35,51 @@ explicitly via `add_clbit()`.
 
 Prebuilt circuits: `Circuit.bell()`, `Circuit.ghz(n)`, `Circuit.qft(n)`.
 
+## Classical feed-forward (dynamic circuits)
+
+A block `if (condition) { ... } else { ... }` runs a body depending on
+mid-circuit measurement results. Conditions are on classical bit indices:
+`(clbit, value)`, `(clbits, value)` for an integer formed from a list of
+clbits (`clbits[0]` least significant), `(creg_name, value)` for a register
+added with `add_creg`, or an `arvak.Condition`. Bodies nest.
+
+```python
+import arvak
+
+# Qiskit-style context managers: the circuit's gate methods write into
+# the open body.
+qc = arvak.Circuit("teleport-x", num_qubits=2, num_clbits=2)
+qc.h(0).measure(0, 0)
+with qc.if_test((0, 1)) as else_:
+    qc.x(1)
+with else_:
+    qc.h(1).h(1)
+qc.measure(1, 1)
+assert qc.has_control_flow()
+assert set(arvak.run_sim(qc, shots=500)) == {"00", "11"}   # feed-forward per shot
+
+# Explicit form with body circuits of the same width.
+body = arvak.Circuit("body", num_qubits=2, num_clbits=2)
+body.x(0)
+qc.if_else(arvak.Condition.register([0, 1], 3), body)
+blk = qc.if_else_blocks()[-1]
+assert blk.condition.clbits == [0, 1] and blk.condition.value == 3
+
+# OpenQASM 3 round trip and compilation keep the blocks.
+assert "if (c[0]) {" in arvak.to_qasm(qc)
+compiled = arvak.compile(qc, coupling_map=arvak.CouplingMap.linear(3),
+                         basis_gates=arvak.BasisGates.iqm(), optimization_level=3)
+assert compiled.has_control_flow()
+```
+
+`size()` and `depth()` count a block as one operation. Supported OpenQASM 3
+subset: `if`/`else` (nested) with conditions `b`, `!b`, `b == 0|1|true|false`,
+`b != ...`, `reg == int`, `reg != int` on registers, slices `c[a:b]`, sets
+`c[{i, j}]` and `let` aliases. `while`, `for`, `switch`, `&&`/`||`, classical
+variables and assignment raise a parse error. Only backends advertising the
+`"dynamic_circuits"` feature (the simulator and IBM) accept blocks; every
+other backend rejects them at `validate`/`submit`.
+
 ## Simulation
 
 `run_sim(circuit, shots)` runs the built-in statevector simulator

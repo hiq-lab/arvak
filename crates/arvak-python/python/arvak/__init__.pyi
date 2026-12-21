@@ -1,6 +1,6 @@
 """Type stubs for Arvak Python bindings."""
 
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 __version__: str
 
@@ -30,6 +30,51 @@ class ClbitId:
 
 QubitArg = Union[QubitId, int]
 ClbitArg = Union[ClbitId, int]
+
+class Condition:
+    """A classical condition, read once when control reaches the block."""
+
+    @staticmethod
+    def bit(clbit: ClbitArg, value: Union[bool, int] = True) -> Condition: ...
+    @staticmethod
+    def register(clbits: List[ClbitArg], value: int) -> Condition:
+        """``int(clbits) == value`` with ``clbits[0]`` the least significant bit."""
+        ...
+    @property
+    def kind(self) -> str: ...
+    @property
+    def clbits(self) -> List[int]: ...
+    @property
+    def value(self) -> int: ...
+
+ConditionArg = Union[
+    Condition,
+    Tuple[ClbitArg, Union[bool, int]],
+    Tuple[List[ClbitArg], int],
+    Tuple[str, int],
+]
+
+class IfElseOp:
+    """Read-only view of an if/else block."""
+
+    @property
+    def condition(self) -> Condition: ...
+    @property
+    def true_body(self) -> Circuit: ...
+    @property
+    def false_body(self) -> Circuit: ...
+    @property
+    def qubits(self) -> List[QubitId]: ...
+    @property
+    def clbits(self) -> List[ClbitId]: ...
+
+class ElseContext:
+    def __enter__(self) -> None: ...
+    def __exit__(self, exc_type, exc_value, traceback) -> bool: ...
+
+class IfTest:
+    def __enter__(self) -> ElseContext: ...
+    def __exit__(self, exc_type, exc_value, traceback) -> bool: ...
 
 class Circuit:
     """A quantum circuit."""
@@ -95,6 +140,33 @@ class Circuit:
     def reset(self, qubit: QubitArg) -> Circuit: ...
     def barrier_all(self) -> Circuit: ...
     def delay(self, qubit: QubitArg, duration: int) -> Circuit: ...
+    def size(self) -> int:
+        """Number of top-level operations; an if/else block counts as one."""
+        ...
+
+    # Classical feed-forward (dynamic circuits)
+    def if_else(
+        self,
+        condition: ConditionArg,
+        true_body: Circuit,
+        false_body: Optional[Circuit] = None,
+    ) -> Circuit:
+        """Append ``if (condition) { true_body } else { false_body }``.
+
+        Bodies must have the same number of qubits and clbits as the circuit.
+        """
+        ...
+    def if_test(self, condition: ConditionArg) -> IfTest:
+        """Qiskit-style context manager::
+
+            with qc.if_test((0, 1)) as else_:
+                qc.x(1)
+            with else_:
+                qc.z(1)
+        """
+        ...
+    def has_control_flow(self) -> bool: ...
+    def if_else_blocks(self) -> List[IfElseOp]: ...
 
     # Pre-built circuits
     @staticmethod

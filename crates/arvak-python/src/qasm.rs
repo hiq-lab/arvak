@@ -29,7 +29,7 @@ use crate::error::parse_to_py_err;
 #[pyfunction]
 pub fn from_qasm(qasm: &str) -> PyResult<PyCircuit> {
     let circuit = arvak_qasm3::parse(qasm).map_err(parse_to_py_err)?;
-    Ok(PyCircuit { inner: circuit })
+    Ok(PyCircuit::wrap(circuit))
 }
 
 /// Emit a Circuit as an OpenQASM 3 string.

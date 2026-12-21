@@ -26,6 +26,9 @@ from arvak._native import (
     Circuit,
     QubitId,
     ClbitId,
+    # Classical feed-forward
+    Condition,
+    IfElseOp,
     # Compilation types
     Layout,
     CouplingMap,
@@ -183,6 +186,9 @@ __all__ = [
     "Circuit",
     "QubitId",
     "ClbitId",
+    # Classical feed-forward
+    "Condition",
+    "IfElseOp",
     # Compilation types
     "Layout",
     "CouplingMap",
