@@ -60,6 +60,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Compilation
     m.add_function(wrap_pyfunction!(compile::compile, m)?)?;
+    m.add_function(wrap_pyfunction!(compile::compile_with_layout, m)?)?;
 
     // Sim submodule
     sim::register(m)?;
