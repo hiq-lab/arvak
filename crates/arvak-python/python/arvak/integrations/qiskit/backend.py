@@ -401,13 +401,134 @@ class ArvakProvider:
 
 
 def _qiskit_to_qasm3(qc) -> str:
-    """Serialize a Qiskit circuit to QASM3 (with QASM2 fallback)."""
+    """Serialize a Qiskit circuit to QASM3 that Arvak's importer accepts.
+
+    Delegates to :func:`arvak.integrations.qiskit.converter.qiskit_to_qasm3`,
+    which lowers gates Arvak does not know natively (``cs``, ``mcx``, custom
+    gates, ``UnitaryGate``, ``initialize`` ...) and keeps the global phase.
+    """
+    from .converter import qiskit_to_qasm3
+    return qiskit_to_qasm3(qc)
+
+
+def _register_sizes(qc) -> Optional[list[int]]:
+    """Classical register sizes in declaration order, if counts can be split.
+
+    Qiskit formats counts of a circuit with several classical registers as
+    space-separated groups (last register leftmost). Arvak flattens all
+    registers into one in declaration order, so the flat key can be split
+    back as long as every clbit belongs to exactly one non-empty register
+    and the registers cover ``qc.clbits`` in order. Returns ``None`` when the
+    flat key is already the Qiskit format (zero or one register) or the
+    split would be ambiguous (loose or aliased bits, empty registers).
+    """
+    cregs = list(getattr(qc, 'cregs', []))
+    if len(cregs) <= 1 or any(reg.size == 0 for reg in cregs):
+        return None
+    flat = [bit for reg in cregs for bit in reg]
+    if flat != list(qc.clbits):
+        return None
+    return [reg.size for reg in cregs]
+
+
+def _format_counts(counts: dict, sizes: Optional[list[int]]) -> dict:
+    """Re-key flat Arvak counts into Qiskit's multi-register format."""
+    if not sizes:
+        return dict(counts)
+    total = sum(sizes)
+    out: dict[str, int] = {}
+    for key, value in counts.items():
+        if len(key) != total:
+            out[key] = out.get(key, 0) + value
+            continue
+        parts = []
+        end = len(key)
+        for size in sizes:  # register 0 holds the rightmost bits
+            parts.append(key[end - size:end])
+            end -= size
+        new_key = ' '.join(reversed(parts))
+        out[new_key] = out.get(new_key, 0) + value
+    return out
+
+
+# Arvak basis-gate name -> (qiskit gate class name, number of parameters).
+_QISKIT_GATE_FOR_ARVAK = {
+    'id': ('IGate', 0), 'x': ('XGate', 0), 'y': ('YGate', 0),
+    'z': ('ZGate', 0), 'h': ('HGate', 0), 's': ('SGate', 0),
+    'sdg': ('SdgGate', 0), 't': ('TGate', 0), 'tdg': ('TdgGate', 0),
+    'sx': ('SXGate', 0), 'sxdg': ('SXdgGate', 0),
+    'rx': ('RXGate', 1), 'ry': ('RYGate', 1), 'rz': ('RZGate', 1),
+    'p': ('PhaseGate', 1), 'u': ('UGate', 3), 'prx': ('RGate', 2),
+    'cx': ('CXGate', 0), 'cy': ('CYGate', 0), 'cz': ('CZGate', 0),
+    'ch': ('CHGate', 0), 'cp': ('CPhaseGate', 1), 'crx': ('CRXGate', 1),
+    'cry': ('CRYGate', 1), 'crz': ('CRZGate', 1), 'swap': ('SwapGate', 0),
+    'iswap': ('iSwapGate', 0), 'ecr': ('ECRGate', 0),
+    'rxx': ('RXXGate', 1), 'ryy': ('RYYGate', 1), 'rzz': ('RZZGate', 1),
+    'ccx': ('CCXGate', 0), 'cswap': ('CSwapGate', 0),
+}
+
+
+def _build_target(num_qubits: int, basis_gates: list[str],
+                  coupling_map: Optional[list[list[int]]]):
+    """Build a ``qiskit.transpiler.Target`` from Arvak backend metadata.
+
+    Without a coupling map every gate is global (all-to-all). With one,
+    1q gates are added on every qubit and 2q gates on both directions of
+    every edge; 3q gates are left out because they cannot be placed on a
+    sparse device without decomposition.
+    """
+    from qiskit.circuit import Delay, Measure, Parameter, Reset
+    from qiskit.circuit import library as lib
+    from qiskit.transpiler import Target
+
+    target = Target(num_qubits=num_qubits, description='arvak')
+    edges: Optional[set] = None
+    if coupling_map is not None:
+        edges = set()
+        for a, b in coupling_map:
+            edges.add((a, b))
+            edges.add((b, a))
+
+    for name in basis_gates:
+        spec = _QISKIT_GATE_FOR_ARVAK.get(name)
+        if spec is None:
+            continue
+        cls_name, n_params = spec
+        gate = getattr(lib, cls_name)(
+            *[Parameter(f'{name}_{i}') for i in range(n_params)]
+        )
+        if edges is None:
+            target.add_instruction(gate, name=gate.name)
+            continue
+        if gate.num_qubits == 1:
+            props = {(q,): None for q in range(num_qubits)}
+        elif gate.num_qubits == 2:
+            props = {edge: None for edge in sorted(edges)}
+        else:
+            continue
+        target.add_instruction(gate, props, name=gate.name)
+
+    for op in (Measure(), Reset()):
+        if edges is None:
+            target.add_instruction(op)
+        else:
+            target.add_instruction(op, {(q,): None for q in range(num_qubits)})
+    if edges is None:
+        target.add_instruction(Delay(Parameter('t')), name='delay')
+    else:
+        target.add_instruction(
+            Delay(Parameter('t')), {(q,): None for q in range(num_qubits)},
+            name='delay',
+        )
+    return target
+
+
+def _arvak_version() -> str:
     try:
-        from qiskit.qasm3 import dumps
-        return dumps(qc)
-    except (ImportError, AttributeError):
-        from qiskit.qasm2 import dumps as dumps2
-        return dumps2(qc)
+        from importlib.metadata import version
+        return version('arvak')
+    except Exception:  # noqa: BLE001 - metadata missing in odd installs
+        return 'unknown'
 
 
 class ArvakBackend:
@@ -434,7 +555,8 @@ class ArvakBackend:
         # Qiskit-compatible metadata
         self.name = self._native.name
         self.description = f"Arvak native backend '{self.name}'"
-        self.backend_version = '2.0.0'
+        self.backend_version = _arvak_version()
+        self._target = None
         # Qiskit-shaped callers introspect this; no semantic meaning beyond
         # "this backend type exists".
         self.online_date = '2024-01-01'
@@ -457,6 +579,49 @@ class ArvakBackend:
         if cm is None:
             return None
         return [[a, b] for (a, b) in cm]
+
+    @property
+    def target(self):
+        """A ``qiskit.transpiler.Target`` describing this backend.
+
+        Built from :attr:`basis_gates` and :attr:`coupling_map`, so
+        ``qiskit.transpile(qc, backend=arvak_backend)`` and
+        ``generate_preset_pass_manager(backend=arvak_backend)`` work.
+        """
+        if self._target is None:
+            self._target = _build_target(
+                self.num_qubits, self.basis_gates, self.coupling_map,
+            )
+        return self._target
+
+    @property
+    def operation_names(self) -> list[str]:
+        return list(self.target.operation_names)
+
+    @property
+    def operations(self) -> list:
+        return list(self.target.operations)
+
+    @property
+    def instructions(self) -> list:
+        return list(self.target.instructions)
+
+    @property
+    def instruction_durations(self):
+        """No calibrated durations are exposed (Qiskit ``BackendV2`` API)."""
+        return self.target.durations()
+
+    @property
+    def dt(self) -> Optional[float]:
+        return None
+
+    @property
+    def dtm(self) -> Optional[float]:
+        return None
+
+    @property
+    def meas_map(self) -> list[list[int]]:
+        return [[q] for q in range(self.num_qubits)]
 
     def capabilities(self):
         """Return the underlying ``arvak.Capabilities`` (HAL view)."""
@@ -483,7 +648,7 @@ class ArvakBackend:
         qasm = _qiskit_to_qasm3(circuit)
         return self._native.validate(qasm)
 
-    def run(self, circuits, shots: int = 1024, **options) -> 'ArvakJob':
+    def run(self, circuits, shots: Optional[int] = 1024, **options) -> 'ArvakJob':
         """Submit one or many Qiskit circuits; return a deferred job handle.
 
         This method submits each circuit and **returns immediately** with
@@ -497,7 +662,8 @@ class ArvakBackend:
 
         Args:
             circuits: A single Qiskit ``QuantumCircuit`` or a list of them.
-            shots: Number of measurement shots (default: 1024).
+            shots: Number of measurement shots (default: 1024; ``None``
+                also means 1024, as in Qiskit's ``BackendV2.run``).
             **options: ``parameters`` is forwarded to HAL ``submit()``.
 
         Returns:
@@ -505,8 +671,13 @@ class ArvakBackend:
             block on completion, ``job.status()`` to poll, ``job.cancel()``
             to abort.
         """
-        if not isinstance(circuits, list):
+        if not isinstance(circuits, (list, tuple)):
             circuits = [circuits]
+        circuits = list(circuits)
+        if shots is None:
+            shots = 1024
+        if isinstance(shots, bool) or not isinstance(shots, int) or shots < 1:
+            raise ValueError(f"shots must be a positive integer, got {shots!r}")
 
         parameters = options.get('parameters')  # forwarded to HAL submit()
 
@@ -515,7 +686,8 @@ class ArvakBackend:
             for qc in circuits
         ]
 
-        return ArvakJob(backend=self, shots=shots, handles=handles)
+        return ArvakJob(backend=self, shots=shots, handles=handles,
+                        circuits=circuits)
 
     def __repr__(self) -> str:
         return f"<ArvakBackend('{self.name}')>"
@@ -539,7 +711,8 @@ class ArvakJob:
     a programming error.
     """
 
-    def __init__(self, backend, shots, counts=None, handles=None):
+    def __init__(self, backend, shots, counts=None, handles=None,
+                 circuits=None):
         if (counts is None) == (handles is None):
             raise ValueError(
                 "ArvakJob requires exactly one of `counts` (eager) or "
@@ -552,6 +725,9 @@ class ArvakJob:
         # Deferred-mode state:
         self._handles = handles  # list[arvak.JobHandle] or None
         self._cached_counts: list[dict[str, int]] | None = None
+        # Submitted Qiskit circuits (optional): used to restore Qiskit's
+        # multi-register count format and for get_counts(circuit) lookup.
+        self._circuits = list(circuits) if circuits is not None else None
 
     def _is_deferred(self) -> bool:
         return self._handles is not None
@@ -574,11 +750,17 @@ class ArvakJob:
         """
         if self._is_deferred():
             if self._cached_counts is None:
-                self._cached_counts = [
+                raw = [
                     dict(h.result(timeout=timeout,
                                   poll_interval_ms=poll_interval_ms).counts)
                     for h in self._handles
                 ]
+                if self._circuits is not None:
+                    raw = [
+                        _format_counts(c, _register_sizes(qc))
+                        for c, qc in zip(raw, self._circuits)
+                    ]
+                self._cached_counts = raw
             counts = self._cached_counts
         else:
             counts = self._counts
@@ -587,6 +769,7 @@ class ArvakJob:
             backend_name=self._backend.name,
             counts=counts,
             shots=self._shots,
+            circuits=self._circuits,
         )
 
     def status(self) -> str:
@@ -649,24 +832,56 @@ class ArvakResult:
     Contains real measurement counts from simulation or hardware.
     """
 
-    def __init__(self, backend_name, counts, shots):
+    def __init__(self, backend_name, counts, shots, circuits=None):
         self.backend_name = backend_name
         self._counts = counts  # list[Dict[str, int]]
         self._shots = shots
+        self._circuits = circuits
+        self.success = True
 
     def get_counts(self, circuit=None):
         """Get measurement counts for a circuit.
 
         Args:
-            circuit: Circuit index (default: 0)
+            circuit: Circuit index (default: 0), the submitted
+                ``QuantumCircuit`` object itself, or its name.
 
         Returns:
-            Dictionary mapping bitstrings to counts
+            Dictionary mapping bitstrings to counts. Bit ``i`` of the key
+            (counted from the right) is clbit ``i``; circuits with several
+            classical registers use Qiskit's space-separated format.
+
+        Raises:
+            IndexError: if the index is out of range.
+            KeyError: if no submitted circuit matches the object or name.
         """
-        idx = 0 if circuit is None else circuit
-        if idx >= len(self._counts):
-            idx = 0
-        return self._counts[idx]
+        idx = self._index_of(circuit)
+        return dict(self._counts[idx])
+
+    def _index_of(self, circuit) -> int:
+        if circuit is None:
+            return 0
+        if isinstance(circuit, bool):
+            raise TypeError("circuit must be an int, a QuantumCircuit or a name")
+        if isinstance(circuit, int):
+            n = len(self._counts)
+            if not -n <= circuit < n:
+                raise IndexError(
+                    f"Result has {n} circuit(s); index {circuit} is out of range"
+                )
+            return circuit % n
+        circuits = self._circuits or []
+        if isinstance(circuit, str):
+            for i, qc in enumerate(circuits):
+                if getattr(qc, 'name', None) == circuit:
+                    return i
+            raise KeyError(f"No circuit named {circuit!r} in this result")
+        for i, qc in enumerate(circuits):
+            if qc is circuit:
+                return i
+        raise KeyError(
+            f"Circuit {getattr(circuit, 'name', circuit)!r} is not part of this result"
+        )
 
     def __repr__(self) -> str:
         return f"<ArvakResult(backend='{self.backend_name}', circuits={len(self._counts)})>"

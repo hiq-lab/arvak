@@ -33,6 +33,12 @@ from qiskit.circuit.random import random_circuit  # noqa: E402
 from qiskit.providers.basic_provider import BasicSimulator  # noqa: E402
 from qiskit.transpiler import CouplingMap as QkCouplingMap  # noqa: E402
 
+# Import the converter directly instead of going through
+# arvak.get_integration("qiskit"): the global IntegrationRegistry can be
+# cleared by other tests (tests/integrations/test_registry.py), which made
+# this module order-dependent in serial runs.
+from arvak.integrations.qiskit.converter import qiskit_to_arvak  # noqa: E402
+
 CASES = int(os.environ.get("ARVAK_DIFF_CASES", "10"))
 SHOTS = 1024
 SEED0 = 20260709
@@ -99,7 +105,7 @@ def test_arvak_matches_qiskit_reference(case: int) -> None:
     reference = _distribution(norm)
 
     # --- Arvak path ---
-    arvak_qc = arvak.get_integration("qiskit").to_arvak(norm)
+    arvak_qc = qiskit_to_arvak(norm)
     compiled = arvak.compile(
         arvak_qc,
         coupling_map=arvak.CouplingMap.from_edge_list(n, edges),
