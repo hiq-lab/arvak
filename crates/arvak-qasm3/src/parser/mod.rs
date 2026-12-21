@@ -336,6 +336,43 @@ mod tests {
         assert!(matches!(result, Err(ParseError::ExpressionTooDeep(_))));
     }
 
+    /// OpenQASM 3 builtin `gphase(θ);` takes no qubits. It only changes the
+    /// global phase, so it adds no instruction.
+    #[test]
+    fn test_gphase_builtin_accumulates_global_phase() {
+        let source = "OPENQASM 3.0;\nqubit[1] q;\ngphase(0.5);\nh q[0];\ngphase(pi / 4);\n";
+        let circuit = parse(source).unwrap();
+        assert_eq!(circuit.dag().num_ops(), 1, "only h is an instruction");
+        let expected = 0.5 + std::f64::consts::FRAC_PI_4;
+        assert!((circuit.dag().global_phase() - expected).abs() < 1e-12);
+    }
+
+    /// Qrisp exports `gate gphase q0 { }` plus `gphase q[i];` (no angle, with
+    /// a qubit operand). That must parse as a no-op, not as an unknown gate.
+    #[test]
+    fn test_gphase_qrisp_form_with_qubit_operand() {
+        let source = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\ngate gphase q0 {  }\n\
+                      qubit[2] q;\nh q[0];\ngphase q[1];\ngphase(0.25) q[0];\ncx q[0], q[1];\n";
+        let circuit = parse(source).unwrap();
+        assert_eq!(circuit.dag().num_ops(), 2, "h and cx only");
+        assert!((circuit.dag().global_phase() - 0.25).abs() < 1e-12);
+    }
+
+    /// A controlled global phase is a real phase gate on the control qubit,
+    /// so it must never be dropped as a no-op.
+    #[test]
+    fn test_ctrl_gphase_is_rejected() {
+        let source = "OPENQASM 3.0;\nqubit[1] q;\nctrl @ gphase(0.5) q[0];\n";
+        assert!(parse(source).is_err());
+    }
+
+    /// Without a builtin `gphase`, a bare `;` after a gate name stays an error.
+    #[test]
+    fn test_other_gate_without_qubits_rejected() {
+        let source = "OPENQASM 3.0;\nqubit[1] q;\nh;\n";
+        assert!(parse(source).is_err());
+    }
+
     #[test]
     fn test_reasonable_nesting_accepted() {
         // Ordinary nesting depths must keep working.
