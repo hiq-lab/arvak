@@ -286,3 +286,70 @@ fn test_zyz_decomposition_roundtrip() {
         );
     }
 }
+
+/// Regression: `acos(|a|)` in the ZYZ extraction turned the one-ulp
+/// rounding error of H·H into a residual `ry(4.2e-8)` (arvak-lite report,
+/// 2026-12-21). Identity products must now vanish exactly, in every basis.
+#[test]
+fn test_optimize_1q_identity_products_vanish_in_every_basis() {
+    use super::OneQubitBasis;
+
+    type Build = fn(&mut Circuit);
+    let cases: [(&str, Build); 7] = [
+        ("h h", |c| {
+            c.h(QubitId(0)).unwrap();
+            c.h(QubitId(0)).unwrap();
+        }),
+        ("x x", |c| {
+            c.x(QubitId(0)).unwrap();
+            c.x(QubitId(0)).unwrap();
+        }),
+        ("y y", |c| {
+            c.y(QubitId(0)).unwrap();
+            c.y(QubitId(0)).unwrap();
+        }),
+        ("s sdg", |c| {
+            c.s(QubitId(0)).unwrap();
+            c.sdg(QubitId(0)).unwrap();
+        }),
+        ("sx^4", |c| {
+            for _ in 0..4 {
+                c.sx(QubitId(0)).unwrap();
+            }
+        }),
+        ("h s s h h sdg sdg h", |c| {
+            c.h(QubitId(0)).unwrap();
+            c.s(QubitId(0)).unwrap();
+            c.s(QubitId(0)).unwrap();
+            c.h(QubitId(0)).unwrap();
+            c.h(QubitId(0)).unwrap();
+            c.sdg(QubitId(0)).unwrap();
+            c.sdg(QubitId(0)).unwrap();
+            c.h(QubitId(0)).unwrap();
+        }),
+        ("rx ry -ry -rx", |c| {
+            c.rx(0.731, QubitId(0)).unwrap();
+            c.ry(-2.17, QubitId(0)).unwrap();
+            c.ry(2.17, QubitId(0)).unwrap();
+            c.rx(-0.731, QubitId(0)).unwrap();
+        }),
+    ];
+    for basis in [OneQubitBasis::ZYZ, OneQubitBasis::U3, OneQubitBasis::ZSX] {
+        for (label, build) in cases {
+            let mut circuit = Circuit::with_size("id", 1, 0);
+            build(&mut circuit);
+            let mut dag = circuit.into_dag();
+            Optimize1qGates::with_basis(basis)
+                .run(&mut dag, &mut PropertySet::new())
+                .unwrap();
+            let left: Vec<String> = dag
+                .topological_ops()
+                .map(|(_, i)| format!("{:?}", i.kind))
+                .collect();
+            assert!(
+                left.is_empty(),
+                "{label} ({basis:?}): identity left residual ops {left:?}"
+            );
+        }
+    }
+}

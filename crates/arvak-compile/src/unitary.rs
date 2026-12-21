@@ -256,10 +256,12 @@ impl Unitary2x2 {
         // For SU(2): U = [[cos(b/2)*e^(-i(a+g)/2), -sin(b/2)*e^(-i(a-g)/2)],
         //                 [sin(b/2)*e^(i(a-g)/2),   cos(b/2)*e^(i(a+g)/2)]]
 
-        // beta is determined by the magnitude of diagonal/off-diagonal.
-        // Clamp the acos *argument*: rounding can push |a| slightly above 1,
-        // and acos(1 + ε) is NaN (which would silently propagate).
-        let beta = 2.0 * a.norm().clamp(0.0, 1.0).acos();
+        // beta is determined by the magnitude of diagonal/off-diagonal:
+        // |a| = cos(beta/2), |c| = sin(beta/2). Use atan2 on both: acos(|a|)
+        // is ill-conditioned near |a| = 1, where one ulp of rounding in |a|
+        // (e.g. H·H) turned into a spurious ry(4e-8) instead of the identity.
+        // atan2 is accurate everywhere and never NaN.
+        let beta = 2.0 * c.norm().atan2(a.norm());
 
         // Handle special cases
         if beta.abs() < EPSILON {
