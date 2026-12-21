@@ -126,6 +126,24 @@ pub fn run_simulation_seeded(
 
     debug!("Circuit has {} instructions", instructions.len());
 
+    // Idle qubits stay |0> and only cost memory (2^n amplitudes) and time.
+    // When results are keyed by clbits, simulate only the qubits that some
+    // operation touches; e.g. a 4-qubit circuit routed onto a 20-qubit
+    // device then runs on 4 qubits. Without measurements the result covers
+    // the full register, so nothing is dropped.
+    let (instructions, num_qubits) = if clbit_readout(&instructions, circuit.num_clbits()).is_some()
+    {
+        compact_active_qubits(&instructions)
+    } else {
+        (instructions, num_qubits)
+    };
+    if num_qubits > MAX_STATEVECTOR_QUBITS {
+        return Err(format!(
+            "circuit acts on {num_qubits} qubits; the statevector simulator supports at most \
+             {MAX_STATEVECTOR_QUBITS}"
+        ));
+    }
+
     let readout = clbit_readout(&instructions, circuit.num_clbits());
     let key = |sv: &Statevector, outcome: usize| match &readout {
         Some(sources) => clbits_to_bitstring(sources, outcome),
@@ -140,10 +158,21 @@ pub fn run_simulation_seeded(
         // classical bit at that moment (later gates on the measured qubit
         // must not change it).
         let num_clbits = readout.as_ref().map_or(0, Vec::len);
+        // The unitary prefix before the first measurement or reset is the
+        // same for every shot: simulate it once.
+        let split = instructions
+            .iter()
+            .position(|i| matches!(i.kind, InstructionKind::Measure | InstructionKind::Reset))
+            .unwrap_or(instructions.len());
+        let (prefix, rest) = instructions.split_at(split);
+        let mut base = Statevector::new(num_qubits);
+        for inst in prefix {
+            base.apply(inst, &mut rng)?;
+        }
         for shot in 0..shots {
-            let mut sv = Statevector::new(num_qubits);
+            let mut sv = base.clone();
             let mut clbits = vec![false; num_clbits];
-            for inst in &instructions {
+            for inst in rest {
                 if matches!(inst.kind, InstructionKind::Measure) {
                     for (qubit, clbit) in inst.qubits.iter().zip(&inst.clbits) {
                         let r: f64 = rand::Rng::r#gen(&mut rng);
@@ -185,6 +214,49 @@ pub fn run_simulation_seeded(
     debug!("Simulation completed in {:?}", elapsed);
 
     Ok(ExecutionResult::new(counts, shots).with_execution_time(elapsed.as_millis() as u64))
+}
+
+/// Largest register the dense statevector engine allocates (2^26 amplitudes,
+/// 1 GiB).
+const MAX_STATEVECTOR_QUBITS: usize = 26;
+
+/// Renumber the qubits that any non-barrier, non-delay operation touches to
+/// `0..k` (in ascending id order) and drop barriers and delays, which are
+/// no-ops for the simulator. Clbits are unchanged. Returns the rewritten
+/// instructions and `k`.
+fn compact_active_qubits(instructions: &[Instruction]) -> (Vec<Instruction>, usize) {
+    let is_noop = |i: &Instruction| {
+        matches!(
+            i.kind,
+            InstructionKind::Barrier | InstructionKind::Delay { .. }
+        )
+    };
+    let mut active: Vec<u32> = instructions
+        .iter()
+        .filter(|i| !is_noop(i))
+        .flat_map(|i| i.qubits.iter().map(|q| q.0))
+        .collect();
+    active.sort_unstable();
+    active.dedup();
+    let index: FxHashMap<u32, u32> = active
+        .iter()
+        .enumerate()
+        .map(|(new, &old)| (old, new as u32))
+        .collect();
+    let rewritten = instructions
+        .iter()
+        .filter(|i| !is_noop(i))
+        .map(|i| Instruction {
+            kind: i.kind.clone(),
+            qubits: i
+                .qubits
+                .iter()
+                .map(|q| arvak_ir::QubitId(index[&q.0]))
+                .collect(),
+            clbits: i.clbits.clone(),
+        })
+        .collect();
+    (rewritten, active.len())
 }
 
 /// Whether sampling the final state is NOT enough: a reset anywhere, or
@@ -498,6 +570,46 @@ mod tests {
 
         let result = run_simulation_seeded(&circuit, 100, Some(1)).unwrap();
         assert_eq!(result.counts.get("10"), 100);
+    }
+
+    /// Regression (integration run 2026-12-21): per-shot trajectories ran on
+    /// the full device register, so a 4-qubit circuit routed onto a
+    /// 20-qubit device with a SWAP behind a measurement took minutes (4000
+    /// shots x 2^20 amplitudes). Idle qubits are now dropped, which also
+    /// lets wide-but-sparse circuits (> 26 declared qubits) run at all.
+    #[test]
+    fn test_trajectories_only_simulate_active_qubits() {
+        let mut circuit = Circuit::with_size("routed_mid", 40, 3);
+        circuit.h(QubitId(31)).unwrap();
+        circuit.cx(QubitId(31), QubitId(33)).unwrap();
+        circuit.measure(QubitId(31), ClbitId(0)).unwrap();
+        // SWAP-like reuse of the measured qubit forces trajectory mode.
+        circuit.swap(QubitId(31), QubitId(35)).unwrap();
+        circuit.x(QubitId(31)).unwrap();
+        circuit.measure(QubitId(31), ClbitId(1)).unwrap();
+        circuit.measure(QubitId(33), ClbitId(2)).unwrap();
+        circuit.barrier(vec![QubitId(0), QubitId(39)]).unwrap();
+
+        let start = std::time::Instant::now();
+        let result = run_simulation_seeded(&circuit, 4000, Some(11)).unwrap();
+        assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+        // c0 = c2 = Bell outcome, c1 = 1 always (q35 was |0>, then X).
+        let total: u64 = result.counts.iter().map(|(_, n)| *n).sum();
+        assert_eq!(total, 4000);
+        assert_eq!(result.counts.get("010") + result.counts.get("111"), 4000);
+        let ones = result.counts.get("111");
+        assert!((1700..=2300).contains(&ones), "expected ~50%, got {ones}");
+    }
+
+    #[test]
+    fn test_too_many_active_qubits_is_an_error_not_a_panic() {
+        let mut circuit = Circuit::with_size("wide", 27, 27);
+        for q in 0..27 {
+            circuit.h(QubitId(q)).unwrap();
+            circuit.measure(QubitId(q), ClbitId(q)).unwrap();
+        }
+        let err = run_simulation_seeded(&circuit, 1, Some(1)).unwrap_err();
+        assert!(err.contains("at most 26"), "{err}");
     }
 
     /// Regression: measurement used to be a no-op and clbits were read

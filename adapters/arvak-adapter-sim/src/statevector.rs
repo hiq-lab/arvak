@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 use arvak_ir::{GateKind, Instruction, InstructionKind, StandardGate};
 
 /// A statevector representing a quantum state.
+#[derive(Clone)]
 pub struct Statevector {
     /// The state amplitudes (2^n complex numbers).
     amplitudes: Vec<Complex64>,
