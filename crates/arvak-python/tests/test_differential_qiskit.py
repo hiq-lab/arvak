@@ -138,3 +138,26 @@ def test_arvak_matches_qiskit_reference(case: int) -> None:
         f"{label}: HARNESS problem — qiskit.transpile itself diverges "
         f"(tvd={qk_tvd:.3f} > {qk_bound:.3f})"
     )
+
+
+def test_registry_path_matches_direct_converter() -> None:
+    """Users reach the converter through ``arvak.get_integration``; keep
+    that path covered even though the sweep above imports it directly."""
+    from arvak.integrations import IntegrationRegistry
+    from arvak.integrations.qiskit import QiskitIntegration
+
+    if "qiskit" not in IntegrationRegistry._integrations:
+        # Another module may have cleared the process-global registry.
+        IntegrationRegistry.register(QiskitIntegration())
+
+    rc = random_circuit(4, 6, max_operands=3, measure=True, seed=SEED0)
+    norm = qiskit.transpile(
+        rc, basis_gates=NORMALIZE_BASIS, optimization_level=0, seed_transpiler=1
+    )
+    via_registry = arvak.get_integration("qiskit").to_arvak(norm)
+    direct = qiskit_to_arvak(norm)
+    assert arvak.to_qasm(via_registry) == arvak.to_qasm(direct)
+    assert _tvd(
+        _distribution(norm),
+        _distribution(qiskit.qasm3.loads(arvak.to_qasm(via_registry))),
+    ) <= _threshold(2**4)

@@ -106,6 +106,91 @@ def _unsupported_ops(circuit) -> set[str]:
     return missing
 
 
+#: Recursion bound when inlining user gate definitions.
+_MAX_INLINE_DEPTH = 32
+
+
+def _standard_gate_map():
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    return get_standard_gate_name_mapping()
+
+
+def _is_standard(op, standard) -> bool:
+    """True if ``op`` is Qiskit's standard gate of that name, not a look-alike."""
+    ref = standard.get(op.name)
+    return ref is not None and getattr(op, "base_class", type(op)) is ref.base_class
+
+
+def _is_impostor(op, standard) -> bool:
+    """A user gate that shares the name of an Arvak-native gate.
+
+    Arvak's importer resolves gates by name and ignores definitions, so such
+    a gate would silently become the standard gate's unitary.
+    """
+    return op.name in ARVAK_NATIVE_GATES and not _is_standard(op, standard)
+
+
+def _contains_impostor(circuit, standard, depth: int = 0) -> bool:
+    for inst in circuit.data:
+        op = inst.operation
+        if op.name in _CONTROL_FLOW:
+            if any(_contains_impostor(b, standard, depth) for b in op.blocks):
+                return True
+            continue
+        if _is_impostor(op, standard):
+            return True
+        if (
+            depth < _MAX_INLINE_DEPTH
+            and not _is_standard(op, standard)
+            and getattr(op, "definition", None) is not None
+            and _contains_impostor(op.definition, standard, depth + 1)
+        ):
+            return True
+    return False
+
+
+def _inline_user_gates(circuit, standard):
+    """Copy of ``circuit`` with every non-standard gate replaced by its body.
+
+    Only used when a user gate shadows an Arvak-native name: after inlining,
+    no operation in the circuit carries a native name it does not deserve,
+    and Qiskit's basis translator lowers the rest as usual.
+    """
+    from qiskit.circuit import Gate
+
+    out = circuit.copy_empty_like()
+
+    def emit(op, qargs, cargs, depth):
+        inline = (
+            isinstance(op, Gate)
+            and op.name not in _CONTROL_FLOW
+            and not _is_standard(op, standard)
+        )
+        if not inline:
+            out.append(op, qargs, cargs, copy=False)
+            return
+        definition = op.definition
+        if definition is None or depth >= _MAX_INLINE_DEPTH:
+            raise QiskitConversionError(
+                f"Gate '{op.name}' is not Qiskit's standard '{op.name}' and "
+                "has no definition Arvak could use"
+            )
+        if definition.global_phase:
+            out.global_phase += definition.global_phase
+        for inner in definition.data:
+            emit(
+                inner.operation,
+                [qargs[definition.find_bit(q).index] for q in inner.qubits],
+                [cargs[definition.find_bit(c).index] for c in inner.clbits],
+                depth + 1,
+            )
+
+    for inst in circuit.data:
+        emit(inst.operation, list(inst.qubits), list(inst.clbits), 0)
+    return out
+
+
 def _lower_to_native(circuit):
     """Rewrite operations Arvak does not know into Arvak's native gate set."""
     from qiskit import transpile
@@ -146,6 +231,9 @@ def prepare_for_arvak(circuit: QuantumCircuit) -> QuantumCircuit:
             "Arvak circuits are numeric; bind them first with "
             "circuit.assign_parameters({...})."
         )
+    standard = _standard_gate_map()
+    if _contains_impostor(circuit, standard):
+        circuit = _inline_user_gates(circuit, standard)
     unsupported = _unsupported_ops(circuit)
     if unsupported:
         try:
