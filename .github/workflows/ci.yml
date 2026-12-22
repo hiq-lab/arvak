@@ -26,7 +26,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hiq-lab/hal-contract-spec
-          ref: adc335e29fbc84f117f572a67c857552a53b3d44 # spec main: v2.3 + ref-impl 0.2.0 — bump deliberately
+          ref: ed23ea3938723c4829b409cbd8e3a2b74f8213ab # spec v2.3 + conformance suite — bump deliberately
           path: .hal-contract
 
       - name: Install Rust toolchain
@@ -70,7 +70,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hiq-lab/hal-contract-spec
-          ref: adc335e29fbc84f117f572a67c857552a53b3d44 # spec main: v2.3 + ref-impl 0.2.0 — bump deliberately
+          ref: ed23ea3938723c4829b409cbd8e3a2b74f8213ab # spec v2.3 + conformance suite — bump deliberately
           path: .hal-contract
 
       - name: Install Rust toolchain
@@ -94,7 +94,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hiq-lab/hal-contract-spec
-          ref: adc335e29fbc84f117f572a67c857552a53b3d44 # spec main: v2.3 + ref-impl 0.2.0 — bump deliberately
+          ref: ed23ea3938723c4829b409cbd8e3a2b74f8213ab # spec v2.3 + conformance suite — bump deliberately
           path: .hal-contract
 
       - name: Install Rust toolchain
@@ -191,7 +191,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hiq-lab/hal-contract-spec
-          ref: adc335e29fbc84f117f572a67c857552a53b3d44 # spec main: v2.3 + ref-impl 0.2.0 — bump deliberately
+          ref: ed23ea3938723c4829b409cbd8e3a2b74f8213ab # spec v2.3 + conformance suite — bump deliberately
           path: .hal-contract
 
       - name: Install Rust toolchain
@@ -222,7 +222,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hiq-lab/hal-contract-spec
-          ref: adc335e29fbc84f117f572a67c857552a53b3d44 # spec main: v2.3 + ref-impl 0.2.0 — bump deliberately
+          ref: ed23ea3938723c4829b409cbd8e3a2b74f8213ab # spec v2.3 + conformance suite — bump deliberately
           path: .hal-contract
 
       - name: Install Rust toolchain
@@ -253,7 +253,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hiq-lab/hal-contract-spec
-          ref: adc335e29fbc84f117f572a67c857552a53b3d44 # spec main: v2.3 + ref-impl 0.2.0 — bump deliberately
+          ref: ed23ea3938723c4829b409cbd8e3a2b74f8213ab # spec v2.3 + conformance suite — bump deliberately
           path: .hal-contract
 
       - name: Install Rust toolchain
@@ -345,7 +345,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hiq-lab/hal-contract-spec
-          ref: adc335e29fbc84f117f572a67c857552a53b3d44 # spec main: v2.3 + ref-impl 0.2.0 — bump deliberately
+          ref: ed23ea3938723c4829b409cbd8e3a2b74f8213ab # spec v2.3 + conformance suite — bump deliberately
           path: .hal-contract
 
       - name: Install Rust toolchain

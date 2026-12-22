@@ -402,6 +402,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "arvak-conformance"
+version = "3.0.0"
+dependencies = [
+ "arvak-adapter-aqt",
+ "arvak-adapter-cudaq",
+ "arvak-adapter-ddsim",
+ "arvak-adapter-ibm",
+ "arvak-adapter-ionq",
+ "arvak-adapter-iqm",
+ "arvak-adapter-qdmi",
+ "arvak-adapter-quandela",
+ "arvak-adapter-quantinuum",
+ "arvak-adapter-scaleway",
+ "arvak-adapter-sim",
+ "arvak-hal",
+ "arvak-ir",
+ "async-trait",
+ "hal-contract",
+ "tokio",
+]
+
+[[package]]
 name = "arvak-dashboard"
 version = "3.0.0"
 dependencies = [

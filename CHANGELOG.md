@@ -5,6 +5,16 @@ All notable changes to Arvak will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Tests
+
+- `arvak-conformance`: 11 of the 12 adapters run the HAL Contract conformance
+  suite, offline, in CI and as a release gate (Braket needs AWS access to
+  construct). Known gaps, listed in `tests/hal_contract.rs`: the simulator,
+  DDSIM and CUDA-Q adapters accept gates outside their gate set in
+  `validate()`, and the simulator's `cancel()` overwrites `Completed`.
+
 ## [3.0.0] - 2026-12-21
 
 A correctness release. Every framework integration is now tested against the
