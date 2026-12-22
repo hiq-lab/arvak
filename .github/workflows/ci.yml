@@ -280,7 +280,9 @@ jobs:
         run: pip install maturin
 
       - name: Build Python bindings
-        run: cd crates/arvak-python && maturin build
+        # Release profile: the oracle suites run thousands of simulations, which
+        # a debug build does not finish within the job timeout.
+        run: cd crates/arvak-python && maturin build --release
 
       - name: Install framework oracles
         # Each framework's own simulator is the test oracle, so the
@@ -288,7 +290,7 @@ jobs:
         run: |
           WHEEL=$(ls target/wheels/*.whl)
           pip install "${WHEEL}[qiskit,cirq,pennylane,qrisp,qecx]" \
-            pytest pytest-xdist hypothesis sympy qiskit-aer qiskit_qasm3_import \
+            pytest pytest-xdist pytest-timeout hypothesis sympy qiskit-aer qiskit_qasm3_import \
             stim pymatching networkx
 
       - name: Check that no oracle suite can skip silently
@@ -328,6 +330,7 @@ jobs:
             crates/arvak-python/tests/test_core_regressions_3_0.py \
             crates/arvak-python/tests/integrations \
             --ignore=crates/arvak-python/tests/integrations/test_nathan.py \
+            --timeout=300 --durations=15 \
             -rs
 
   security:
