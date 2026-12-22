@@ -112,7 +112,7 @@ jobs:
           path: crates/arvak-python/dist
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       matrix:
         target: [aarch64]
@@ -214,7 +214,7 @@ jobs:
 
   qdmi-macos:
     name: QDMI Device Library (macOS ARM)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
