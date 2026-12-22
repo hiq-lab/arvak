@@ -1,0 +1,29 @@
+[package]
+name = "arvak-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HAL Contract conformance tests for Arvak's backends"
+publish = false
+
+[dependencies]
+hal-contract = { workspace = true, features = ["conformance"] }
+arvak-hal = { workspace = true }
+arvak-ir = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+arvak-adapter-aqt = { path = "../../adapters/arvak-adapter-aqt" }
+arvak-adapter-cudaq = { workspace = true }
+arvak-adapter-ddsim = { workspace = true }
+arvak-adapter-ibm = { path = "../../adapters/arvak-adapter-ibm" }
+arvak-adapter-ionq = { workspace = true }
+arvak-adapter-iqm = { path = "../../adapters/arvak-adapter-iqm" }
+arvak-adapter-qdmi = { path = "../../adapters/arvak-adapter-qdmi" }
+arvak-adapter-quandela = { workspace = true }
+arvak-adapter-quantinuum = { path = "../../adapters/arvak-adapter-quantinuum" }
+arvak-adapter-scaleway = { path = "../../adapters/arvak-adapter-scaleway" }
+arvak-adapter-sim = { workspace = true }
+tokio = { workspace = true }
