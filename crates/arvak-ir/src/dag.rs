@@ -184,14 +184,18 @@ impl CircuitDag {
         self.wire_front.insert(wire, in_node);
     }
 
-    /// Apply an instruction to the circuit.
-    #[allow(clippy::needless_pass_by_value, clippy::cast_possible_truncation)]
-    pub fn apply(&mut self, instruction: Instruction) -> IrResult<NodeIndex> {
+    /// Check an instruction against the DAG's wires and gate arity.
+    #[allow(clippy::cast_possible_truncation)]
+    fn validate_instruction(&self, instruction: &Instruction) -> IrResult<()> {
         // Get gate name for error context
         let gate_name = match &instruction.kind {
             InstructionKind::Gate(gate) => Some(gate.name().to_string()),
             _ => None,
         };
+
+        // `if`/`else` blocks: closure invariant, condition, body
+        // instructions (recursively), nesting depth.
+        crate::control_flow::validate_structure(instruction, 0)?;
 
         // Validate gate arity matches qubit count
         if let InstructionKind::Gate(gate) = &instruction.kind {
@@ -236,6 +240,14 @@ impl CircuitDag {
                 });
             }
         }
+
+        Ok(())
+    }
+
+    /// Apply an instruction to the circuit.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn apply(&mut self, instruction: Instruction) -> IrResult<NodeIndex> {
+        self.validate_instruction(&instruction)?;
 
         // Add the operation node
         let op_node = self.graph.add_node(DagNode::Op(instruction.clone()));
@@ -302,19 +314,44 @@ impl CircuitDag {
     /// (e.g., `apply()` or `substitute_node()`) since a well-formed circuit DAG is
     /// always acyclic. Use `verify_integrity()` to detect cycles before calling this.
     pub fn topological_ops(&self) -> impl Iterator<Item = (NodeIndex, &Instruction)> {
-        let sorted: Vec<_> = petgraph::algo::toposort(&self.graph, None)
-            .expect("DAG contains a cycle — this is a bug in DAG construction; call verify_integrity() to diagnose")
-            .into_iter()
-            .filter_map(|idx| {
-                if let DagNode::Op(inst) = &self.graph[idx] {
-                    Some((idx, inst))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // Kahn's algorithm, always taking the ready node with the smallest
+        // index. For a DAG built by `apply` (indices in program order) this
+        // reproduces program order exactly, so the order is deterministic
+        // and stable under emit -> parse round trips; petgraph's DFS-based
+        // `toposort` is valid but shuffles independent operations.
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
 
-        // Sort is already topological, but let's make it deterministic
+        let n = self.graph.node_count();
+        let mut indegree: Vec<usize> = vec![0; n];
+        for e in self.graph.edge_references() {
+            indegree[e.target().index()] += 1;
+        }
+        let mut ready: BinaryHeap<Reverse<usize>> = indegree
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| **d == 0)
+            .map(|(i, _)| Reverse(i))
+            .collect();
+        let mut sorted = Vec::with_capacity(n);
+        while let Some(Reverse(i)) = ready.pop() {
+            let idx = NodeIndex::new(i);
+            if let DagNode::Op(inst) = &self.graph[idx] {
+                sorted.push((idx, inst));
+            }
+            for succ in self.graph.neighbors_directed(idx, Direction::Outgoing) {
+                let d = &mut indegree[succ.index()];
+                // Parallel edges (one per shared wire) each count once.
+                *d -= 1;
+                if *d == 0 {
+                    ready.push(Reverse(succ.index()));
+                }
+            }
+        }
+        assert!(
+            sorted.len() <= n && indegree.iter().all(|&d| d == 0),
+            "DAG contains a cycle — this is a bug in DAG construction; call verify_integrity() to diagnose"
+        );
         sorted.into_iter()
     }
 
@@ -436,18 +473,137 @@ impl CircuitDag {
         Ok(instruction)
     }
 
-    /// Substitute a node with a sequence of instructions.
+    /// Substitute a node with a sequence of instructions, in place.
+    ///
+    /// The replacement instructions are spliced into the position of
+    /// `node`: on every wire they are ordered after the node's
+    /// predecessors and before its successors. Each replacement may only
+    /// use wires (qubits / clbits) of the node being replaced.
+    ///
+    /// Returns the node indices of the inserted instructions. As with
+    /// [`remove_op`](Self::remove_op), other previously obtained indices may
+    /// be invalidated.
     pub fn substitute_node(
         &mut self,
         node: NodeIndex,
         replacement: impl IntoIterator<Item = Instruction>,
     ) -> IrResult<Vec<NodeIndex>> {
-        let _old = self.remove_op(node)?;
-        let mut new_nodes = vec![];
+        let old = self
+            .graph
+            .node_weight(node)
+            .and_then(DagNode::instruction)
+            .ok_or(IrError::InvalidNode)?
+            .clone();
+        let old_wires: Vec<WireId> = old
+            .qubits
+            .iter()
+            .map(|&q| WireId::Qubit(q))
+            .chain(old.clbits.iter().map(|&c| WireId::Clbit(c)))
+            .collect();
+
+        let replacement: Vec<Instruction> = replacement.into_iter().collect();
+        // A block may only be replaced by (or replace) instructions covering
+        // the same wires; otherwise ordering against the block's closure is
+        // lost.
+        let touches_block = old.is_if_else() || replacement.iter().any(Instruction::is_if_else);
+        if touches_block {
+            let mut q: Vec<QubitId> = replacement.iter().flat_map(|i| i.qubits.clone()).collect();
+            let mut c: Vec<ClbitId> = replacement.iter().flat_map(|i| i.clbits.clone()).collect();
+            q.sort_unstable();
+            q.dedup();
+            c.sort_unstable();
+            c.dedup();
+            let mut oq = old.qubits.clone();
+            let mut oc = old.clbits.clone();
+            oq.sort_unstable();
+            oc.sort_unstable();
+            if q != oq || c != oc {
+                return Err(IrError::InvalidControlFlow(
+                    "substitute_node: an if_else block can only be exchanged for \
+                     instructions covering exactly the same qubits and clbits"
+                        .into(),
+                ));
+            }
+        }
+        for inst in &replacement {
+            self.validate_instruction(inst)?;
+            let foreign = inst
+                .qubits
+                .iter()
+                .map(|&q| WireId::Qubit(q))
+                .chain(inst.clbits.iter().map(|&c| WireId::Clbit(c)))
+                .find(|w| !old_wires.contains(w));
+            if let Some(w) = foreign {
+                return Err(IrError::InvalidDag(format!(
+                    "substitute_node: replacement '{}' uses wire {w:?} that the \
+                     replaced node does not touch",
+                    inst.name()
+                )));
+            }
+        }
+
+        // Current predecessor of `node` on each of its wires.
+        let mut front: FxHashMap<WireId, NodeIndex> = self
+            .graph
+            .edges_directed(node, Direction::Incoming)
+            .map(|e| (e.weight().wire, e.source()))
+            .collect();
+
+        // Chain the replacements between the predecessors and `node`.
+        let mut new_nodes = Vec::with_capacity(replacement.len());
         for inst in replacement {
-            new_nodes.push(self.apply(inst)?);
+            let wires: Vec<WireId> = inst
+                .qubits
+                .iter()
+                .map(|&q| WireId::Qubit(q))
+                .chain(inst.clbits.iter().map(|&c| WireId::Clbit(c)))
+                .collect();
+            let new_node = self.graph.add_node(DagNode::Op(inst));
+            for wire in wires {
+                let prev = front[&wire];
+                if let Some(eid) = self
+                    .graph
+                    .edges_directed(prev, Direction::Outgoing)
+                    .find(|e| e.weight().wire == wire && e.target() == node)
+                    .map(|e| e.id())
+                {
+                    self.graph.remove_edge(eid);
+                }
+                self.graph.add_edge(prev, new_node, DagEdge { wire });
+                self.graph.add_edge(new_node, node, DagEdge { wire });
+                front.insert(wire, new_node);
+            }
+            new_nodes.push(new_node);
+        }
+
+        // Drop the original node; `remove_op` reconnects the (new)
+        // predecessors to the successors and maintains the wire fronts.
+        let last_idx = NodeIndex::new(self.graph.node_count() - 1);
+        self.remove_op(node)?;
+        // `remove_op` swap-removes: the last node now lives at `node`.
+        for idx in &mut new_nodes {
+            if *idx == last_idx && last_idx != node {
+                *idx = node;
+            }
         }
         Ok(new_nodes)
+    }
+
+    /// Whether any operation is an `if`/`else` block.
+    pub fn has_control_flow(&self) -> bool {
+        self.graph
+            .node_weights()
+            .any(|n| matches!(n, DagNode::Op(i) if i.is_if_else()))
+    }
+
+    /// Maximum `if`/`else` nesting depth (0 without blocks).
+    pub fn max_block_depth(&self) -> usize {
+        self.graph
+            .node_weights()
+            .filter_map(|n| n.instruction().and_then(Instruction::as_if_else))
+            .map(crate::control_flow::IfElse::depth)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Get the number of qubits.
@@ -675,7 +831,16 @@ impl CircuitDag {
             }
         }
 
-        // 6. Check all operation nodes are reachable from some In node.
+        // 6. Every block's stored operands match its bodies.
+        for node in self.graph.node_weights() {
+            if let DagNode::Op(inst) = node {
+                if inst.is_if_else() {
+                    crate::control_flow::validate_structure(inst, 0)?;
+                }
+            }
+        }
+
+        // 7. Check all operation nodes are reachable from some In node.
         // A successful toposort already visits all nodes in the graph, so
         // if it succeeds (which it does since we checked acyclicity above),
         // all nodes are reachable. We only need to verify the sorted set
@@ -900,5 +1065,207 @@ mod tests {
             .unwrap();
 
         dag.verify_integrity().unwrap();
+    }
+
+    fn names(dag: &CircuitDag) -> Vec<String> {
+        dag.topological_ops()
+            .map(|(_, i)| {
+                format!(
+                    "{}{:?}",
+                    i.name(),
+                    i.qubits.iter().map(|q| q.0).collect::<Vec<_>>()
+                )
+            })
+            .collect()
+    }
+
+    /// Regression: `substitute_node` used to remove the node and `apply` the
+    /// replacement, which appended it at the END of the circuit instead of
+    /// splicing it into the node's position.
+    #[test]
+    fn test_substitute_node_is_in_place() {
+        let mut dag = CircuitDag::new();
+        dag.add_qubit(QubitId(0));
+        dag.add_qubit(QubitId(1));
+        dag.apply(Instruction::single_qubit_gate(StandardGate::X, QubitId(0)))
+            .unwrap();
+        let mid = dag
+            .apply(Instruction::two_qubit_gate(
+                StandardGate::CZ,
+                QubitId(0),
+                QubitId(1),
+            ))
+            .unwrap();
+        dag.apply(Instruction::single_qubit_gate(StandardGate::Y, QubitId(0)))
+            .unwrap();
+        dag.apply(Instruction::single_qubit_gate(StandardGate::Z, QubitId(1)))
+            .unwrap();
+
+        let new = dag
+            .substitute_node(
+                mid,
+                [
+                    Instruction::single_qubit_gate(StandardGate::H, QubitId(1)),
+                    Instruction::two_qubit_gate(StandardGate::CX, QubitId(0), QubitId(1)),
+                    Instruction::single_qubit_gate(StandardGate::H, QubitId(1)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(new.len(), 3);
+        dag.verify_integrity().unwrap();
+        assert_eq!(dag.num_ops(), 6);
+
+        let order = names(&dag);
+        let pos = |n: &str| order.iter().position(|x| x == n).unwrap();
+        assert!(pos("x[0]") < pos("cx[0, 1]"), "{order:?}");
+        assert!(pos("cx[0, 1]") < pos("y[0]"), "{order:?}");
+        assert!(pos("cx[0, 1]") < pos("z[1]"), "{order:?}");
+        let h_positions: Vec<usize> = order
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| *n == "h[1]")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(h_positions[0] < pos("cx[0, 1]") && pos("cx[0, 1]") < h_positions[1]);
+        assert!(h_positions[1] < pos("z[1]"), "{order:?}");
+        for idx in new {
+            assert!(dag.get_instruction(idx).is_some(), "stale index returned");
+        }
+
+        // Appending after a substitution still lands at the end.
+        dag.apply(Instruction::single_qubit_gate(StandardGate::S, QubitId(1)))
+            .unwrap();
+        assert_eq!(names(&dag).last().unwrap(), "s[1]");
+        dag.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn test_substitute_node_rejects_foreign_wires() {
+        let mut dag = CircuitDag::new();
+        dag.add_qubit(QubitId(0));
+        dag.add_qubit(QubitId(1));
+        let n = dag
+            .apply(Instruction::single_qubit_gate(StandardGate::X, QubitId(0)))
+            .unwrap();
+        let err = dag.substitute_node(
+            n,
+            [Instruction::single_qubit_gate(StandardGate::X, QubitId(1))],
+        );
+        assert!(err.is_err());
+        assert_eq!(dag.num_ops(), 1, "failed substitution must not mutate");
+    }
+
+    fn block_dag() -> CircuitDag {
+        let mut dag = CircuitDag::new();
+        for q in 0..3 {
+            dag.add_qubit(QubitId(q));
+        }
+        for c in 0..2 {
+            dag.add_clbit(ClbitId(c));
+        }
+        dag
+    }
+
+    fn if_x(cond_clbit: u32, q: u32) -> Instruction {
+        Instruction::if_else(
+            crate::control_flow::Condition::bit(ClbitId(cond_clbit), true),
+            vec![Instruction::single_qubit_gate(StandardGate::X, QubitId(q))],
+            vec![],
+        )
+        .unwrap()
+    }
+
+    /// A block conditioned on c0 is ordered after the measurement that
+    /// writes c0 and before a later measurement into c0, even though it
+    /// acts on a different qubit.
+    #[test]
+    fn test_block_orders_against_its_condition_clbit() {
+        let mut dag = block_dag();
+        dag.apply(Instruction::measure(QubitId(0), ClbitId(0)))
+            .unwrap();
+        // Independent op on another wire, applied after the block in program
+        // order but free to commute.
+        let blk = dag.apply(if_x(0, 2)).unwrap();
+        dag.apply(Instruction::measure(QubitId(1), ClbitId(0)))
+            .unwrap();
+        dag.verify_integrity().unwrap();
+        let order = names(&dag);
+        assert_eq!(order, vec!["measure[0]", "if_else[2]", "measure[1]"]);
+        // The block node has a clbit edge in from the first measure and out
+        // to the second.
+        let preds: Vec<_> = dag
+            .graph()
+            .edges_directed(blk, Direction::Incoming)
+            .map(|e| e.weight().wire)
+            .collect();
+        assert!(preds.contains(&WireId::Clbit(ClbitId(0))));
+        assert!(dag.has_control_flow());
+        assert_eq!(dag.max_block_depth(), 1);
+        assert_eq!(dag.num_ops(), 3);
+        assert_eq!(dag.depth(), 3);
+    }
+
+    #[test]
+    fn test_two_blocks_on_same_clbit_stay_ordered() {
+        let mut dag = block_dag();
+        dag.apply(if_x(1, 0)).unwrap();
+        dag.apply(if_x(1, 2)).unwrap();
+        let order: Vec<_> = dag
+            .topological_ops()
+            .map(|(_, i)| i.qubits.clone())
+            .collect();
+        assert_eq!(order, vec![vec![QubitId(0)], vec![QubitId(2)]]);
+        // They share the clbit wire, so they are not parallel.
+        assert_eq!(dag.depth(), 2);
+    }
+
+    #[test]
+    fn test_hand_built_block_with_wrong_operands_is_rejected() {
+        let mut dag = block_dag();
+        let mut inst = if_x(0, 2);
+        inst.qubits = vec![QubitId(1)];
+        let err = dag.apply(inst).unwrap_err();
+        assert!(matches!(err, IrError::InvalidControlFlow(_)), "{err}");
+        let mut inst = if_x(0, 2);
+        inst.clbits = vec![];
+        assert!(dag.apply(inst).is_err());
+        assert_eq!(dag.num_ops(), 0);
+    }
+
+    #[test]
+    fn test_block_with_unknown_clbit_is_rejected() {
+        let mut dag = block_dag();
+        let err = dag.apply(if_x(9, 0)).unwrap_err();
+        assert!(matches!(err, IrError::ClbitNotFound { .. }), "{err}");
+    }
+
+    #[test]
+    fn test_block_serde_roundtrip() {
+        let inner = if_x(1, 0);
+        let outer = Instruction::if_else(
+            crate::control_flow::Condition::register([ClbitId(0), ClbitId(1)], 2).unwrap(),
+            vec![inner, Instruction::measure(QubitId(1), ClbitId(1))],
+            vec![Instruction::reset(QubitId(2))],
+        )
+        .unwrap();
+        let json = serde_json::to_string(&outer).unwrap();
+        let back: Instruction = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, outer);
+        let mut dag = block_dag();
+        dag.apply(back).unwrap();
+        dag.verify_integrity().unwrap();
+        assert_eq!(dag.max_block_depth(), 2);
+    }
+
+    #[test]
+    fn test_substitute_block_requires_same_closure() {
+        let mut dag = block_dag();
+        let n = dag.apply(if_x(0, 2)).unwrap();
+        let err = dag.substitute_node(
+            n,
+            [Instruction::single_qubit_gate(StandardGate::X, QubitId(2))],
+        );
+        assert!(err.is_err());
+        assert_eq!(dag.num_ops(), 1);
     }
 }

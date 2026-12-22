@@ -326,8 +326,17 @@ fn test_all_18_qdmi_functions() {
         );
         assert_eq!(format, ffi::QDMI_PROGRAM_FORMAT_QASM3);
 
-        // Unsupported property
+        // Valid but unsupported property → NOTSUPPORTED.
         let mut sz_ret: usize = 0;
+        let ret = ARVAK_QDMI_device_session_query_device_property(
+            session,
+            ffi::QDMI_DEVICE_PROPERTY_MINATOMDISTANCE,
+            0,
+            std::ptr::null_mut(),
+            &raw mut sz_ret,
+        );
+        assert_eq!(ret, ffi::QDMI_ERROR_NOTSUPPORTED);
+        // Out-of-range enum value (QDMI_IS_INVALID_ENUM_VALUE) → INVALIDARGUMENT.
         let ret = ARVAK_QDMI_device_session_query_device_property(
             session,
             999,
@@ -335,7 +344,44 @@ fn test_all_18_qdmi_functions() {
             std::ptr::null_mut(),
             &raw mut sz_ret,
         );
-        assert_eq!(ret, ffi::QDMI_ERROR_NOTSUPPORTED);
+        assert_eq!(ret, ffi::QDMI_ERROR_INVALIDARGUMENT);
+        // LIBRARYVERSION names the implemented QDMI version.
+        let lib = query_string(|sz, val, szr| {
+            ARVAK_QDMI_device_session_query_device_property(
+                session,
+                ffi::QDMI_DEVICE_PROPERTY_LIBRARYVERSION,
+                sz,
+                val,
+                szr,
+            )
+        });
+        #[cfg(not(feature = "qdmi-v1-3"))]
+        assert_eq!(lib, "1.4.0");
+        #[cfg(feature = "qdmi-v1-3")]
+        assert_eq!(lib, "1.3.2");
+        // A second session_init on an initialized session → BADSTATE.
+        assert_eq!(
+            ARVAK_QDMI_device_session_init(session),
+            ffi::QDMI_ERROR_BADSTATE
+        );
+        // ...and so does changing its parameters.
+        let ret = ARVAK_QDMI_device_session_set_parameter(
+            session,
+            ffi::QDMI_DEVICE_SESSION_PARAMETER_TOKEN,
+            token.len(),
+            token.as_ptr().cast(),
+        );
+        assert_eq!(ret, ffi::QDMI_ERROR_BADSTATE);
+        // Out-of-range site handle → INVALIDARGUMENT.
+        let ret = ARVAK_QDMI_device_session_query_site_property(
+            session,
+            (num_sites + 1) as *mut c_void,
+            ffi::QDMI_SITE_PROPERTY_INDEX,
+            0,
+            std::ptr::null_mut(),
+            &raw mut sz_ret,
+        );
+        assert_eq!(ret, ffi::QDMI_ERROR_INVALIDARGUMENT);
 
         // ── Function 8: query_site_property ──────────────────────────
         eprintln!("[8/18] query_site_property");
@@ -472,6 +518,21 @@ fn test_all_18_qdmi_functions() {
                 )
             });
             eprintln!("         [{i:2}] {name:6} {qubits}q {params}p");
+            // Arity must match the gate's definition (cy/ch/crx/... used to
+            // be reported as 1-qubit, rxx/rzz with 2 parameters).
+            let expected = match name.as_str() {
+                "x" | "h" | "sx" | "s" | "t" => Some((1, 0)),
+                "rx" | "ry" | "rz" | "p" => Some((1, 1)),
+                "prx" => Some((1, 2)),
+                "u" => Some((1, 3)),
+                "cx" | "cy" | "cz" | "ch" | "swap" | "iswap" => Some((2, 0)),
+                "crx" | "cry" | "crz" | "cp" | "rxx" | "ryy" | "rzz" => Some((2, 1)),
+                "ccx" | "cswap" => Some((3, 0)),
+                _ => None,
+            };
+            if let Some(exp) = expected {
+                assert_eq!((qubits, params), exp, "arity of {name}");
+            }
         }
 
         // ── Function 10: create_device_job ───────────────────────────
@@ -607,15 +668,16 @@ fn test_all_18_qdmi_functions() {
         // ── Function 16: job_get_results ─────────────────────────────
         eprintln!("[16/18] job_get_results");
 
-        // HISTKEYS (null-separated bitstrings)
+        // HISTKEYS: one comma-separated, NUL-terminated string (QDMI spec)
         let keys_buf = query_bytes(|sz, val, szr| {
             get_results(job, ffi::QDMI_JOB_RESULT_HISTKEYS, sz, val, szr)
         });
-        let keys: Vec<&str> = std::str::from_utf8(&keys_buf)
+        assert_eq!(keys_buf.last(), Some(&0), "HISTKEYS must be NUL-terminated");
+        let keys: Vec<&str> = std::str::from_utf8(&keys_buf[..keys_buf.len() - 1])
             .unwrap()
-            .split('\0')
-            .filter(|s| !s.is_empty())
+            .split(',')
             .collect();
+        assert!(keys.iter().all(|k| !k.is_empty() && !k.contains('\0')));
         eprintln!("       HISTKEYS = {:?}", keys);
         assert!(!keys.is_empty(), "no histogram keys");
 
@@ -633,13 +695,32 @@ fn test_all_18_qdmi_functions() {
         eprintln!("       HISTVALUES = {:?}", values);
         assert_eq!(keys.len(), values.len());
 
-        // SHOTS
-        let shots_buf =
-            query_bytes(|sz, val, szr| get_results(job, ffi::QDMI_JOB_RESULT_SHOTS, sz, val, szr));
-        let total_shots = u64::from_ne_bytes(shots_buf[..8].try_into().unwrap());
-        eprintln!("       SHOTS = {total_shots}");
+        // SHOTS is a per-shot `char*` list in QDMI; the gRPC result only
+        // carries aggregated counts, so the device reports NOTSUPPORTED
+        // (it used to return a u64 total, which violated the spec).
+        let mut sz = 0usize;
+        let ret = get_results(
+            job,
+            ffi::QDMI_JOB_RESULT_SHOTS,
+            0,
+            std::ptr::null_mut(),
+            &raw mut sz,
+        );
+        assert_eq!(ret, ffi::QDMI_ERROR_NOTSUPPORTED);
+        let total_shots: u64 = values.iter().sum();
+        eprintln!("       total shots = {total_shots}");
         assert_eq!(total_shots, 512);
-        assert_eq!(values.iter().sum::<u64>(), total_shots);
+        // Too-small buffer → INVALIDARGUMENT (QDMI spec), nothing written.
+        let mut one = [0u8; 1];
+        let ret = get_results(
+            job,
+            ffi::QDMI_JOB_RESULT_HISTVALUES,
+            one.len(),
+            one.as_mut_ptr().cast(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(ret, ffi::QDMI_ERROR_INVALIDARGUMENT);
+        assert_eq!(one, [0]);
 
         // Verify Bell state: should be ~50/50 |00⟩ and |11⟩
         eprintln!("       Histogram:");
@@ -691,7 +772,7 @@ fn test_all_18_qdmi_functions() {
             let ret = ARVAK_QDMI_device_job_get_results(
                 job,
                 1,
-                ffi::QDMI_JOB_RESULT_SHOTS,
+                ffi::QDMI_JOB_RESULT_HISTVALUES,
                 0,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -712,10 +793,14 @@ fn test_all_18_qdmi_functions() {
                 &raw mut job3,
             );
             assert_eq!(ret, ffi::QDMI_SUCCESS);
-            let shots3 = query_bytes(|sz, val, szr| {
-                get_results(job3, ffi::QDMI_JOB_RESULT_SHOTS, sz, val, szr)
+            let vals3 = query_bytes(|sz, val, szr| {
+                get_results(job3, ffi::QDMI_JOB_RESULT_HISTVALUES, sz, val, szr)
             });
-            assert_eq!(u64::from_ne_bytes(shots3[..8].try_into().unwrap()), 512);
+            let total3: u64 = vals3
+                .chunks_exact(8)
+                .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+                .sum();
+            assert_eq!(total3, 512);
             // The original program is not recoverable from a retrieved job.
             let ret = ARVAK_QDMI_device_job_get_program(
                 job3,
@@ -727,7 +812,7 @@ fn test_all_18_qdmi_functions() {
             assert_eq!(ret, ffi::QDMI_ERROR_NOTSUPPORTED);
             // ...and it cannot be resubmitted.
             assert_eq!(ARVAK_QDMI_device_job_submit(job3), ffi::QDMI_ERROR_BADSTATE);
-            assert_eq!(ARVAK_QDMI_device_job_free(job3), ffi::QDMI_SUCCESS);
+            ARVAK_QDMI_device_job_free(job3);
 
             let unknown = c"00000000-0000-0000-0000-000000000000";
             let ret = ARVAK_QDMI_device_session_retrieve_device_job_by_id(
@@ -761,15 +846,22 @@ fn test_all_18_qdmi_functions() {
 
         // ── Function 18: job_free ────────────────────────────────────
         eprintln!("[18/18] job_free");
-        let ret = ARVAK_QDMI_device_job_free(job);
-        assert_eq!(ret, ffi::QDMI_SUCCESS);
-        let ret = ARVAK_QDMI_device_job_free(job2);
-        assert_eq!(ret, ffi::QDMI_SUCCESS);
+        // `void` per the QDMI spec; freeing twice or a null handle is a no-op.
+        ARVAK_QDMI_device_job_free(job);
+        ARVAK_QDMI_device_job_free(job2);
+        ARVAK_QDMI_device_job_free(job2);
+        ARVAK_QDMI_device_job_free(std::ptr::null_mut());
+        // A freed job handle is rejected, not dereferenced.
+        let mut st: c_int = 0;
+        assert_eq!(
+            ARVAK_QDMI_device_job_check(job, &raw mut st),
+            ffi::QDMI_ERROR_INVALIDARGUMENT
+        );
 
         // ── Function 6: session_free ─────────────────────────────────
         eprintln!("[6/18] session_free");
-        let ret = ARVAK_QDMI_device_session_free(session);
-        assert_eq!(ret, ffi::QDMI_SUCCESS);
+        ARVAK_QDMI_device_session_free(session);
+        ARVAK_QDMI_device_session_free(std::ptr::null_mut());
 
         // ── Function 2: device_finalize ──────────────────────────────
         eprintln!("[2/18] device_finalize");
@@ -779,6 +871,13 @@ fn test_all_18_qdmi_functions() {
         // After finalize, all functions should return BADSTATE
         let ret = ARVAK_QDMI_device_session_alloc(&raw mut session);
         assert_eq!(ret, ffi::QDMI_ERROR_BADSTATE);
+
+        // A new lifecycle after finalize works again (used to stay dead).
+        assert_eq!(ARVAK_QDMI_device_initialize(), ffi::QDMI_SUCCESS);
+        let ret = ARVAK_QDMI_device_session_alloc(&raw mut session);
+        assert_eq!(ret, ffi::QDMI_SUCCESS);
+        ARVAK_QDMI_device_session_free(session);
+        assert_eq!(ARVAK_QDMI_device_finalize(), ffi::QDMI_SUCCESS);
 
         eprintln!("\n=== ALL QDMI DEVICE FUNCTIONS TESTED SUCCESSFULLY ===");
     }

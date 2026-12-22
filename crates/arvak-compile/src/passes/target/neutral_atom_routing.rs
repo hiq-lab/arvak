@@ -82,6 +82,7 @@ impl Pass for NeutralAtomRouting {
 
     #[allow(clippy::cast_possible_truncation)]
     fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        crate::control_flow::reject_control_flow(dag, "neutral-atom routing")?;
         let layout = properties
             .layout
             .as_ref()

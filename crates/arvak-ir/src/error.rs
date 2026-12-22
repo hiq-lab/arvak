@@ -52,6 +52,20 @@ pub enum IrError {
     #[error("Cannot perform operation on parameterized circuit")]
     ParameterizedCircuit,
 
+    /// A malformed `if`/`else` block (bad condition, inconsistent
+    /// operands, forbidden body instruction).
+    #[error("Invalid control flow: {0}")]
+    InvalidControlFlow(String),
+
+    /// `if`/`else` blocks nested deeper than supported.
+    #[error("if/else blocks nested {depth} deep; at most {max} levels are supported")]
+    ControlFlowTooDeep {
+        /// Nesting depth reached.
+        depth: usize,
+        /// Maximum supported depth.
+        max: usize,
+    },
+
     /// Duplicate qubit in operation.
     #[error("Duplicate qubit {qubit:?} in operation{}", format_gate_context(.gate_name))]
     DuplicateQubit {

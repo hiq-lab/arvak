@@ -23,6 +23,7 @@
 mod backend;
 mod circuit;
 mod compile;
+mod control_flow;
 mod error;
 mod qasm;
 mod qubits;
@@ -44,6 +45,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<qubits::PyQubitId>()?;
     m.add_class::<qubits::PyClbitId>()?;
     m.add_class::<circuit::PyCircuit>()?;
+    control_flow::register(m)?;
 
     // Compilation types
     m.add_class::<compile::PyLayout>()?;
@@ -60,6 +62,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Compilation
     m.add_function(wrap_pyfunction!(compile::compile, m)?)?;
+    m.add_function(wrap_pyfunction!(compile::compile_with_layout, m)?)?;
 
     // Sim submodule
     sim::register(m)?;

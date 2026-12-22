@@ -305,7 +305,11 @@ impl Pass for Optimize1qGates {
         PassKind::Transformation
     }
 
-    fn run(&self, dag: &mut CircuitDag, _properties: &mut PropertySet) -> CompileResult<()> {
+    fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        // A block ends every 1q run on its qubits (it is not a `Gate`);
+        // each body is optimized independently, its global phase dropped.
+        crate::control_flow::run_on_blocks(self, dag, properties)?;
+
         // Process one run at a time, re-discovering runs after each modification.
         // petgraph's remove_node uses swap-remove, which invalidates the last
         // node's NodeIndex. Re-discovering after each modification ensures all

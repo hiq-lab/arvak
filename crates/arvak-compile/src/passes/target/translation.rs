@@ -33,6 +33,9 @@ impl Pass for BasisTranslation {
     }
 
     fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        // Translate inside `if`/`else` bodies with the same basis.
+        crate::control_flow::run_on_blocks(self, dag, properties)?;
+
         let basis_gates = properties
             .basis_gates
             .as_ref()

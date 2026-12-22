@@ -11,8 +11,12 @@ categories = ["science", "api-bindings"]
 
 [features]
 default = []
-# Enable this feature when QDMI library is installed on the system
+# Link against a system QDMI driver library (QDMI 1.4 client ABI). Set
+# QDMI_LIB_DIR (search path + rpath) and optionally QDMI_LIB_NAME (default
+# "qdmi"; MQT Core's driver is "mqt-core-qdmi-driver").
 system-qdmi = []
+# Use the QDMI 1.2/1.3 client ABI instead (implies system-qdmi).
+qdmi-client-v1-3 = ["system-qdmi"]
 
 [dependencies]
 arvak-ir = { workspace = true }

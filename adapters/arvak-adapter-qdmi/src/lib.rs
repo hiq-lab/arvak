@@ -26,7 +26,10 @@
 //!
 //! # Feature Flags
 //!
-//! - `system-qdmi`: Link against the system QDMI library (requires `libqdmi.so`)
+//! - `system-qdmi`: Link against a QDMI driver library using the QDMI 1.4
+//!   client ABI. `QDMI_LIB_DIR` / `QDMI_LIB_NAME` (default `qdmi`) select the
+//!   library, e.g. MQT Core's `mqt-core-qdmi-driver`.
+//! - `qdmi-client-v1-3`: same, for a QDMI 1.2/1.3 driver.
 //!
 //! Without this feature, the adapter runs in mock mode for testing.
 //!

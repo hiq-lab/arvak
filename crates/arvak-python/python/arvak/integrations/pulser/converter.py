@@ -259,30 +259,26 @@ def _apply_cz(
 def pulser_to_arvak(sequence: Any) -> 'arvak.Circuit':
     """Convert a Pulser Sequence to an Arvak Circuit.
 
-    Currently supports digital-mode sequences only. Extracts the
-    register size and creates a placeholder Arvak circuit.
+    Not implemented: translating pulse-level sequences back into gates is
+    not supported. Before 3.0 this returned an empty placeholder circuit
+    with the register's qubit count, which silently dropped every pulse.
 
     Args:
-        sequence: Pulser Sequence (digital mode)
-
-    Returns:
-        Arvak Circuit
+        sequence: Pulser Sequence
 
     Raises:
-        TypeError: If sequence is not a digital-mode Pulser Sequence
+        TypeError: If ``sequence`` is not a Pulser Sequence.
+        NotImplementedError: Always, for a valid Sequence.
     """
-    import json
-    import arvak
-
     if not hasattr(sequence, "to_abstract_repr"):
         raise TypeError(
-            "Expected a Pulser Sequence with digital mode. "
-            "Analog-only sequences are not yet supported."
+            "Expected a Pulser Sequence (an object with to_abstract_repr())."
         )
-
-    abstract = json.loads(sequence.to_abstract_repr())
-    n_qubits = len(abstract.get("register", []))
-    return arvak.Circuit("pulser_import", num_qubits=max(n_qubits, 1))
+    raise NotImplementedError(
+        "Pulser -> Arvak conversion is not supported: pulse sequences cannot be "
+        "translated back into gates. Build the circuit in Arvak (or any gate-level "
+        "framework) and use arvak_to_pulser() for the Pulser direction."
+    )
 
 
 def _safe_duration(area: float, channel: Any) -> int:

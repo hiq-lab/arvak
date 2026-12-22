@@ -51,6 +51,14 @@ impl Pass for NoiseInjectionPass {
             None => return Ok(()),
         };
 
+        // Inject noise for gates and measurements inside `if`/`else` bodies;
+        // the channels stay inside the body they belong to.
+        crate::control_flow::map_blocks(dag, &mut |body| {
+            let mut body_props = crate::control_flow::body_properties(properties);
+            body_props.insert(profile.clone());
+            self.run(body, &mut body_props)
+        })?;
+
         // Collect injection points (can't mutate DAG while iterating)
         let mut gate_injections: Vec<Instruction> = Vec::new();
         let mut readout_injections: Vec<Instruction> = Vec::new();

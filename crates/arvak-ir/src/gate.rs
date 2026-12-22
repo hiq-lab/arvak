@@ -307,36 +307,48 @@ impl CustomGate {
     }
 }
 
-/// Classical condition for conditional gates.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ClassicalCondition {
-    /// The name of the classical register.
-    pub register: String,
-    /// The value to compare against.
-    pub value: u64,
-}
-
-impl ClassicalCondition {
-    /// Create a new classical condition.
-    pub fn new(register: impl Into<String>, value: u64) -> Self {
-        Self {
-            register: register.into(),
-            value,
-        }
-    }
-}
-
 /// A gate with associated metadata.
+///
+/// Classical conditions are not part of a gate: feed-forward is expressed
+/// with [`InstructionKind::IfElse`](crate::InstructionKind::IfElse) blocks.
+/// Deserializing a gate that still carries the pre-3.0 `"condition"` key
+/// fails instead of silently dropping the condition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "GateRepr")]
 pub struct Gate {
     /// The kind of gate.
     pub kind: GateKind,
     /// Optional label for the gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Optional classical condition.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub condition: Option<ClassicalCondition>,
+}
+
+/// Wire format of [`Gate`], used to reject the removed `condition` field.
+#[derive(Deserialize)]
+struct GateRepr {
+    kind: GateKind,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    condition: Option<serde::de::IgnoredAny>,
+}
+
+impl TryFrom<GateRepr> for Gate {
+    type Error = String;
+
+    fn try_from(repr: GateRepr) -> Result<Self, Self::Error> {
+        if repr.condition.is_some() {
+            return Err(format!(
+                "gate '{}' carries a classical \"condition\"; gate-level conditions were \
+                 removed in Arvak 3.0, use an if_else block instead",
+                repr.kind.name()
+            ));
+        }
+        Ok(Gate {
+            kind: repr.kind,
+            label: repr.label,
+        })
+    }
 }
 
 impl Gate {
@@ -345,7 +357,6 @@ impl Gate {
         Self {
             kind: GateKind::Standard(gate),
             label: None,
-            condition: None,
         }
     }
 
@@ -354,7 +365,6 @@ impl Gate {
         Self {
             kind: GateKind::Custom(gate),
             label: None,
-            condition: None,
         }
     }
 
@@ -362,13 +372,6 @@ impl Gate {
     #[must_use]
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
-        self
-    }
-
-    /// Add a classical condition to the gate.
-    #[must_use]
-    pub fn with_condition(mut self, condition: ClassicalCondition) -> Self {
-        self.condition = Some(condition);
         self
     }
 
@@ -417,10 +420,38 @@ mod tests {
         assert_eq!(h.name(), "h");
         assert_eq!(h.num_qubits(), 1);
         assert!(h.label.is_none());
-        assert!(h.condition.is_none());
 
         let h_labeled = Gate::standard(StandardGate::H).with_label("my_hadamard");
         assert_eq!(h_labeled.label, Some("my_hadamard".to_string()));
+    }
+
+    #[test]
+    fn test_gate_serde_roundtrip() {
+        let g =
+            Gate::standard(StandardGate::Rz(ParameterExpression::constant(0.5))).with_label("lbl");
+        let json = serde_json::to_string(&g).unwrap();
+        assert!(!json.contains("condition"), "{json}");
+        let back: Gate = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, g);
+    }
+
+    /// Replaces the pre-3.0 `test_conditioned_gate_is_rejected`: a condition
+    /// must never be silently dropped. Gate-level conditions no longer exist,
+    /// so serialized gates that still carry one must fail to load.
+    #[test]
+    fn test_legacy_condition_json_is_rejected() {
+        let json = r#"{"kind":{"Standard":"X"},"condition":{"register":"c","value":1}}"#;
+        let err = serde_json::from_str::<Gate>(json).unwrap_err();
+        assert!(err.to_string().contains("condition"), "{err}");
+        // Through an instruction, too.
+        let inst = r#"{"kind":{"Gate":{"kind":{"Standard":"X"},"condition":{"register":"c","value":1}}},"qubits":[0],"clbits":[]}"#;
+        assert!(serde_json::from_str::<crate::Instruction>(inst).is_err());
+        // Without the key the same gate loads.
+        let ok = r#"{"kind":{"Standard":"X"}}"#;
+        assert_eq!(
+            serde_json::from_str::<Gate>(ok).unwrap(),
+            Gate::standard(StandardGate::X)
+        );
     }
 
     #[test]

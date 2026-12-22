@@ -39,7 +39,7 @@ impl CircuitSnapshot {
         let mut multi_qubit_gates = 0usize;
         let mut total_ops = 0usize;
 
-        for (_idx, inst) in dag.topological_ops() {
+        for inst in crate::ops::leaf_ops(dag) {
             total_ops += 1;
             if let InstructionKind::Gate(gate) = &inst.kind {
                 let name = gate.name().to_string();
@@ -252,5 +252,23 @@ mod tests {
 
         assert!(!observer.pass_records.is_empty());
         assert_eq!(observer.initial_metrics.depth, observer.final_metrics.depth);
+    }
+    /// Gates inside `if`/`else` bodies appear in pass snapshots.
+    #[test]
+    fn test_snapshot_includes_if_else_bodies() {
+        let qasm = r"
+OPENQASM 3.0;
+qubit[3] q;
+bit[2] c;
+h q[0];
+measure q[0] -> c[0];
+if (c[0]) { ccx q[0], q[1], q[2]; cx q[1], q[2]; cx q[0], q[1]; rz(0.3) q[2]; }
+";
+        let circuit = arvak_qasm3::parse(qasm).unwrap();
+        let snapshot = CircuitSnapshot::capture(circuit.dag());
+        assert_eq!(snapshot.total_ops, 6);
+        assert_eq!(snapshot.single_qubit_gates, 2);
+        assert_eq!(snapshot.two_qubit_gates, 2);
+        assert_eq!(snapshot.multi_qubit_gates, 1);
     }
 }

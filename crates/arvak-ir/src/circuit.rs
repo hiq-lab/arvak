@@ -1,7 +1,8 @@
 //! High-level circuit builder API.
 
+use crate::control_flow::{Condition, IfElse};
 use crate::dag::CircuitDag;
-use crate::error::IrResult;
+use crate::error::{IrError, IrResult};
 use crate::gate::{Gate, StandardGate};
 use crate::instruction::Instruction;
 use crate::noise::{NoiseModel, NoiseRole};
@@ -630,6 +631,95 @@ impl Circuit {
     }
 
     // =========================================================================
+    // Classical control flow
+    // =========================================================================
+
+    /// Append `if (condition) { true_body } else { false_body }`.
+    ///
+    /// Each closure receives a scratch circuit with the same qubits and
+    /// classical bits as `self`; the operations it adds (in program order)
+    /// become the body. A body may not add qubits or classical bits. A block
+    /// whose bodies are both empty is a no-op and is not added.
+    pub fn if_else(
+        &mut self,
+        condition: Condition,
+        true_body: impl FnOnce(&mut Circuit) -> IrResult<()>,
+        false_body: impl FnOnce(&mut Circuit) -> IrResult<()>,
+    ) -> IrResult<&mut Self> {
+        let t = self.build_body(true_body)?;
+        let f = self.build_body(false_body)?;
+        self.append_if_else(IfElse::new(condition, t, f))
+    }
+
+    /// Append `if (condition) { body }` (no `else`).
+    pub fn if_then(
+        &mut self,
+        condition: Condition,
+        body: impl FnOnce(&mut Circuit) -> IrResult<()>,
+    ) -> IrResult<&mut Self> {
+        let t = self.build_body(body)?;
+        self.append_if_else(IfElse::new(condition, t, vec![]))
+    }
+
+    /// Append a prebuilt block. Its operands are recomputed from its bodies.
+    pub fn append_if_else(&mut self, block: IfElse) -> IrResult<&mut Self> {
+        if block.true_body.is_empty() && block.false_body.is_empty() {
+            block.condition.validate()?;
+            return Ok(self);
+        }
+        self.dag.apply(Instruction::from_if_else(block)?)?;
+        Ok(self)
+    }
+
+    /// Whether the circuit contains an `if`/`else` block.
+    pub fn has_control_flow(&self) -> bool {
+        self.dag.has_control_flow()
+    }
+
+    /// An empty circuit with the same qubits and classical bits.
+    pub fn empty_like(&self) -> Self {
+        let mut dag = CircuitDag::new();
+        for q in &self.qubits {
+            dag.add_qubit(q.id);
+        }
+        for c in &self.clbits {
+            dag.add_clbit(c.id);
+        }
+        dag.set_level(self.dag.level());
+        Self {
+            name: self.name.clone(),
+            qubits: self.qubits.clone(),
+            clbits: self.clbits.clone(),
+            dag,
+            next_qubit_id: self.next_qubit_id,
+            next_clbit_id: self.next_clbit_id,
+        }
+    }
+
+    /// The operations of this circuit in program order, for use as a block
+    /// body.
+    pub fn to_body(&self) -> Vec<Instruction> {
+        self.dag
+            .topological_ops()
+            .map(|(_, inst)| inst.clone())
+            .collect()
+    }
+
+    fn build_body(
+        &self,
+        build: impl FnOnce(&mut Circuit) -> IrResult<()>,
+    ) -> IrResult<Vec<Instruction>> {
+        let mut scratch = self.empty_like();
+        build(&mut scratch)?;
+        if scratch.num_qubits() != self.num_qubits() || scratch.num_clbits() != self.num_clbits() {
+            return Err(IrError::InvalidControlFlow(
+                "an if/else body may not add qubits or classical bits".into(),
+            ));
+        }
+        Ok(scratch.to_body())
+    }
+
+    // =========================================================================
     // Pre-built circuits
     // =========================================================================
 
@@ -807,5 +897,48 @@ mod tests {
             .unwrap();
 
         assert_eq!(circuit.depth(), 3); // H, CX, parallel measures
+    }
+
+    #[test]
+    fn test_if_else_builder() {
+        let mut c = Circuit::with_size("ff", 2, 2);
+        c.h(QubitId(0)).unwrap();
+        c.measure(QubitId(0), ClbitId(0)).unwrap();
+        c.if_else(
+            Condition::bit(ClbitId(0), true),
+            |b| {
+                b.x(QubitId(1))?;
+                Ok(())
+            },
+            |b| {
+                b.z(QubitId(1))?.measure(QubitId(1), ClbitId(1))?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(c.has_control_flow());
+        let ops = c.to_body();
+        assert_eq!(ops.len(), 3);
+        let blk = ops[2].as_if_else().unwrap();
+        assert_eq!(blk.true_body.len(), 1);
+        assert_eq!(blk.false_body.len(), 2);
+        assert_eq!(ops[2].qubits, vec![QubitId(1)]);
+        assert_eq!(ops[2].clbits, vec![ClbitId(0), ClbitId(1)]);
+    }
+
+    #[test]
+    fn test_if_then_rejects_growing_body_and_drops_empty() {
+        let mut c = Circuit::with_size("ff", 1, 1);
+        let err = c
+            .if_then(Condition::bit(ClbitId(0), true), |b| {
+                b.add_qubit();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, IrError::InvalidControlFlow(_)));
+        c.if_then(Condition::bit(ClbitId(0), true), |_| Ok(()))
+            .unwrap();
+        assert!(!c.has_control_flow());
+        assert_eq!(c.dag().num_ops(), 0);
     }
 }

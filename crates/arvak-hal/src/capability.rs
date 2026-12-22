@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 // ── Re-exported from HAL Contract spec ──────────────────────────────────────
 pub use hal_contract::capability::{NoiseProfile, Topology, TopologyKind};
 
+/// Feature flag: the backend executes classical feed-forward (`if`/`else`
+/// blocks conditioned on mid-circuit measurement results).
+pub const FEATURE_DYNAMIC_CIRCUITS: &str = "dynamic_circuits";
+
 /// Hardware capabilities of a quantum backend.
 ///
 /// Describes what a backend can do: qubit count, supported gates,
@@ -61,6 +65,11 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// Whether the backend advertises [`FEATURE_DYNAMIC_CIRCUITS`].
+    pub fn supports_dynamic_circuits(&self) -> bool {
+        self.features.iter().any(|f| f == FEATURE_DYNAMIC_CIRCUITS)
+    }
+
     /// Create capabilities for a simulator.
     pub fn simulator(num_qubits: u32) -> Self {
         Self {
@@ -116,7 +125,7 @@ impl Capabilities {
             max_shots: 100_000,
             max_circuit_ops: None,
             is_simulator: false,
-            features: vec!["dynamic_circuits".into()],
+            features: vec![FEATURE_DYNAMIC_CIRCUITS.into()],
             noise_profile: None,
         }
     }

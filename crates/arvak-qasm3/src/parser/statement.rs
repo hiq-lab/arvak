@@ -1,7 +1,7 @@
 //! Statement parsing for QASM3.
 
 use super::Parser;
-use crate::ast::{BitRef, GateCall, QubitRef, Range, Statement};
+use crate::ast::{BitRef, GateCall, QubitRef, Statement};
 use crate::error::{ParseError, ParseResult};
 use crate::lexer::Token;
 
@@ -22,7 +22,30 @@ impl Parser {
             Token::Barrier => self.parse_barrier(),
             Token::Delay => self.parse_delay(),
             Token::If => self.parse_if(),
-            Token::For => self.parse_for(),
+            Token::Let => self.parse_alias(),
+            Token::Int
+            | Token::Float
+            | Token::Bool
+            | Token::Const
+            | Token::Input
+            | Token::Output
+            | Token::Def
+            | Token::Return => Err(ParseError::Unsupported(format!(
+                "'{token}' (line {}): classical variables, inputs and subroutines are not \
+                 supported; {}",
+                self.peek_line(),
+                super::CONTROL_FLOW_SUBSET
+            ))),
+            Token::While => Err(ParseError::Unsupported(format!(
+                "while loops (line {}); {}",
+                self.peek_line(),
+                super::CONTROL_FLOW_SUBSET
+            ))),
+            Token::For => Err(ParseError::Unsupported(format!(
+                "for loops (line {}); {}",
+                self.peek_line(),
+                super::CONTROL_FLOW_SUBSET
+            ))),
             Token::Gate => self.parse_gate_def(),
             // Built-in gates have dedicated tokens but parse as gate calls.
             Token::GateU => {
@@ -162,6 +185,20 @@ impl Parser {
     /// Parse if statement.
     fn parse_if(&mut self) -> ParseResult<Statement> {
         self.expect(Token::If)?;
+        if self.block_depth >= super::MAX_BLOCK_DEPTH {
+            return Err(ParseError::Unsupported(format!(
+                "if statements nested deeper than {} levels (line {})",
+                super::MAX_BLOCK_DEPTH,
+                self.line()
+            )));
+        }
+        self.block_depth += 1;
+        let result = self.parse_if_rest();
+        self.block_depth -= 1;
+        result
+    }
+
+    fn parse_if_rest(&mut self) -> ParseResult<Statement> {
         self.expect(Token::LParen)?;
         let condition = self.parse_expression()?;
         self.expect(Token::RParen)?;
@@ -181,29 +218,20 @@ impl Parser {
         })
     }
 
-    /// Parse for loop.
-    fn parse_for(&mut self) -> ParseResult<Statement> {
-        self.expect(Token::For)?;
-        let variable = self.parse_identifier()?;
-        self.expect(Token::In)?;
-        self.expect(Token::LBracket)?;
-        let start = self.parse_expression()?;
-        self.expect(Token::Colon)?;
-        let end = self.parse_expression()?;
-        let step = if self.consume(&Token::Colon) {
-            Some(self.parse_expression()?)
-        } else {
-            None
-        };
-        self.expect(Token::RBracket)?;
-
-        let body = self.parse_block_or_statement()?;
-
-        Ok(Statement::For {
-            variable,
-            range: Range { start, end, step },
-            body,
-        })
+    /// Parse `let name = <expression>;`.
+    fn parse_alias(&mut self) -> ParseResult<Statement> {
+        self.expect(Token::Let)?;
+        let name = self.parse_identifier()?;
+        self.expect(Token::Eq)?;
+        let value = self.parse_expression()?;
+        if self.check(&Token::Plus) {
+            return Err(ParseError::Unsupported(format!(
+                "register concatenation in let (line {})",
+                self.peek_line()
+            )));
+        }
+        self.expect(Token::Semicolon)?;
+        Ok(Statement::Alias { name, value })
     }
 
     /// Parse gate definition.
@@ -242,6 +270,33 @@ impl Parser {
     /// Parse statement starting with identifier (gate call or assignment).
     fn parse_identifier_statement(&mut self) -> ParseResult<Statement> {
         let name = self.parse_identifier()?;
+
+        if matches!(name.as_str(), "switch" | "break" | "continue" | "end")
+            && matches!(self.peek(), Some(Token::LParen | Token::Semicolon))
+        {
+            return Err(ParseError::Unsupported(format!(
+                "'{name}' (line {}); {}",
+                self.line(),
+                super::CONTROL_FLOW_SUBSET
+            )));
+        }
+
+        // OpenQASM 2 register declarations: `qreg q[n];` / `creg c[n];`.
+        if (name == "qreg" || name == "creg") && matches!(self.peek(), Some(Token::Identifier(_))) {
+            let reg = self.parse_identifier()?;
+            self.expect(Token::LBracket)?;
+            let size = self.parse_int_literal()?;
+            self.expect(Token::RBracket)?;
+            self.expect(Token::Semicolon)?;
+            let size = Some(u32::try_from(size).map_err(|_| {
+                ParseError::Generic(format!("Register size {size} exceeds maximum"))
+            })?);
+            return Ok(if name == "qreg" {
+                Statement::QubitDecl { name: reg, size }
+            } else {
+                Statement::BitDecl { name: reg, size }
+            });
+        }
 
         // Check for assignment: c = measure q; or c[0] = expr;
         if self.check(&Token::Eq) || self.check(&Token::LBracket) {

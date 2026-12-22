@@ -46,6 +46,38 @@ fn to_clbit_id(obj: &Bound<'_, PyAny>) -> PyResult<arvak_ir::ClbitId> {
 #[pyclass(name = "Circuit", from_py_object)]
 pub struct PyCircuit {
     pub(crate) inner: arvak_ir::Circuit,
+    /// Number of `if_test`/`else_` bodies currently open on this circuit
+    /// (while > 0, `inner` is a scratch body circuit).
+    pub(crate) open_blocks: u32,
+    /// Identifier of the body `inner` currently is (0: the circuit itself).
+    /// Every opened body gets a fresh id, so an `else_` can check that it is
+    /// entered in the same body its `if_test` was appended to.
+    pub(crate) scope: u64,
+    /// Next unused body id.
+    pub(crate) next_scope: u64,
+}
+
+impl PyCircuit {
+    /// Wrap an IR circuit.
+    pub(crate) fn wrap(inner: arvak_ir::Circuit) -> Self {
+        Self {
+            inner,
+            open_blocks: 0,
+            scope: 0,
+            next_scope: 1,
+        }
+    }
+
+    /// Fail if a control-flow body is open (the operation would change the
+    /// circuit's width, which a body may not do).
+    fn ensure_no_open_block(&self, what: &str) -> PyResult<()> {
+        if self.open_blocks > 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "{what} is not allowed inside an open if_test/else_ block"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[pymethods]
@@ -62,9 +94,7 @@ impl PyCircuit {
     #[new]
     #[pyo3(signature = (name, num_qubits=0, num_clbits=0))]
     fn new(name: &str, num_qubits: u32, num_clbits: u32) -> Self {
-        Self {
-            inner: arvak_ir::Circuit::with_size(name, num_qubits, num_clbits),
-        }
+        Self::wrap(arvak_ir::Circuit::with_size(name, num_qubits, num_clbits))
     }
 
     /// Get the name of the circuit.
@@ -99,16 +129,18 @@ impl PyCircuit {
     ///
     /// Returns:
     ///     The QubitId of the new qubit.
-    fn add_qubit(&mut self) -> PyQubitId {
-        self.inner.add_qubit().into()
+    fn add_qubit(&mut self) -> PyResult<PyQubitId> {
+        self.ensure_no_open_block("add_qubit")?;
+        Ok(self.inner.add_qubit().into())
     }
 
     /// Add a classical bit to the circuit.
     ///
     /// Returns:
     ///     The ClbitId of the new classical bit.
-    fn add_clbit(&mut self) -> PyClbitId {
-        self.inner.add_clbit().into()
+    fn add_clbit(&mut self) -> PyResult<PyClbitId> {
+        self.ensure_no_open_block("add_clbit")?;
+        Ok(self.inner.add_clbit().into())
     }
 
     /// Add a quantum register with multiple qubits.
@@ -119,12 +151,14 @@ impl PyCircuit {
     ///
     /// Returns:
     ///     A list of QubitIds for the new qubits.
-    fn add_qreg(&mut self, name: &str, size: u32) -> Vec<PyQubitId> {
-        self.inner
+    fn add_qreg(&mut self, name: &str, size: u32) -> PyResult<Vec<PyQubitId>> {
+        self.ensure_no_open_block("add_qreg")?;
+        Ok(self
+            .inner
             .add_qreg(name, size)
             .into_iter()
             .map(Into::into)
-            .collect()
+            .collect())
     }
 
     /// Add a classical register with multiple bits.
@@ -135,12 +169,14 @@ impl PyCircuit {
     ///
     /// Returns:
     ///     A list of ClbitIds for the new classical bits.
-    fn add_creg(&mut self, name: &str, size: u32) -> Vec<PyClbitId> {
-        self.inner
+    fn add_creg(&mut self, name: &str, size: u32) -> PyResult<Vec<PyClbitId>> {
+        self.ensure_no_open_block("add_creg")?;
+        Ok(self
+            .inner
             .add_creg(name, size)
             .into_iter()
             .map(Into::into)
-            .collect()
+            .collect())
     }
 
     // =========================================================================
@@ -528,10 +564,11 @@ impl PyCircuit {
     ///
     /// If there are not enough classical bits, they will be added.
     fn measure_all(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
-        slf.borrow_mut(py)
-            .inner
-            .measure_all()
-            .map_err(ir_to_py_err)?;
+        {
+            let mut c = slf.borrow_mut(py);
+            c.ensure_no_open_block("measure_all")?;
+            c.inner.measure_all().map_err(ir_to_py_err)?;
+        }
         Ok(slf)
     }
 
@@ -567,6 +604,91 @@ impl PyCircuit {
     }
 
     // =========================================================================
+    // Classical feed-forward
+    // =========================================================================
+
+    /// Append `if (condition) { true_body } else { false_body }`.
+    ///
+    /// Args:
+    ///     condition: A `Condition`, `(clbit, value)` (clbit an int or
+    ///         ClbitId, value a bool or 0/1), `(clbits, value)` for an
+    ///         integer formed from a list of clbits (LSB first), or
+    ///         `(creg_name, value)` for a register added with `add_creg`.
+    ///     true_body: Circuit with the same number of qubits and clbits,
+    ///         run when the condition holds.
+    ///     false_body: Optional circuit of the same width, run otherwise.
+    ///
+    /// Returns:
+    ///     The circuit (for chaining). A global phase of a body circuit is
+    ///     discarded (it is unobservable on a classically selected branch).
+    ///
+    /// Raises:
+    ///     ValueError: If a body has a different width or the condition is
+    ///         malformed.
+    #[pyo3(signature = (condition, true_body, false_body=None))]
+    fn if_else(
+        slf: Py<Self>,
+        py: Python<'_>,
+        condition: &Bound<'_, PyAny>,
+        true_body: PyRef<'_, PyCircuit>,
+        false_body: Option<PyRef<'_, PyCircuit>>,
+    ) -> PyResult<Py<Self>> {
+        {
+            let mut c = slf.borrow_mut(py);
+            let cond = crate::control_flow::condition_of(&c.inner, condition)?;
+            crate::control_flow::check_width(&c.inner, &true_body.inner, "true_body")?;
+            let f = match &false_body {
+                Some(fb) => {
+                    crate::control_flow::check_width(&c.inner, &fb.inner, "false_body")?;
+                    fb.inner.to_body()
+                }
+                None => vec![],
+            };
+            let block = arvak_ir::IfElse::new(cond, true_body.inner.to_body(), f);
+            c.inner.append_if_else(block).map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid if_else: {e}"))
+            })?;
+        }
+        Ok(slf)
+    }
+
+    /// Open an `if` block as a context manager (Qiskit style).
+    ///
+    /// Example:
+    ///     >>> with qc.if_test((0, 1)) as else_:
+    ///     ...     qc.x(1)
+    ///     >>> with else_:
+    ///     ...     qc.z(1)
+    ///
+    /// Inside the `with`, the circuit's builder methods write into the
+    /// body. `else_` must be used directly after its `if_test` block.
+    fn if_test(
+        slf: Py<Self>,
+        py: Python<'_>,
+        condition: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::control_flow::PyIfTest> {
+        let cond = crate::control_flow::condition_of(&slf.borrow(py).inner, condition)?;
+        crate::control_flow::PyIfTest::new(py, slf, cond)
+    }
+
+    /// Whether the circuit contains an `if`/`else` block.
+    fn has_control_flow(&self) -> bool {
+        self.inner.has_control_flow()
+    }
+
+    /// The top-level `if`/`else` blocks in program order (read-only views;
+    /// each body is a Circuit of the same width, so nested blocks are
+    /// reached through `true_body.if_else_blocks()`).
+    fn if_else_blocks(&self) -> PyResult<Vec<crate::control_flow::PyIfElseOp>> {
+        self.inner
+            .dag()
+            .topological_ops()
+            .filter(|(_, i)| i.is_if_else())
+            .map(|(_, i)| crate::control_flow::PyIfElseOp::from_instruction(&self.inner, i))
+            .collect()
+    }
+
+    // =========================================================================
     // Pre-built circuits
     // =========================================================================
 
@@ -577,7 +699,7 @@ impl PyCircuit {
     #[staticmethod]
     fn bell() -> PyResult<Self> {
         let circuit = arvak_ir::Circuit::bell().map_err(ir_to_py_err)?;
-        Ok(Self { inner: circuit })
+        Ok(Self::wrap(circuit))
     }
 
     /// Create a GHZ state circuit.
@@ -590,7 +712,7 @@ impl PyCircuit {
     #[staticmethod]
     fn ghz(n: u32) -> PyResult<Self> {
         let circuit = arvak_ir::Circuit::ghz(n).map_err(ir_to_py_err)?;
-        Ok(Self { inner: circuit })
+        Ok(Self::wrap(circuit))
     }
 
     /// Create a QFT circuit (without measurements).
@@ -603,7 +725,7 @@ impl PyCircuit {
     #[staticmethod]
     fn qft(n: u32) -> PyResult<Self> {
         let circuit = arvak_ir::Circuit::qft(n).map_err(ir_to_py_err)?;
-        Ok(Self { inner: circuit })
+        Ok(Self::wrap(circuit))
     }
 
     fn __repr__(&self) -> String {
@@ -623,8 +745,6 @@ impl PyCircuit {
 
 impl Clone for PyCircuit {
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
+        Self::wrap(self.inner.clone())
     }
 }

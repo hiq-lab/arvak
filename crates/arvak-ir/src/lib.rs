@@ -74,6 +74,7 @@
 //! | `CCX` | 3 | Toffoli (CCNOT) gate |
 
 pub mod circuit;
+pub mod control_flow;
 pub mod dag;
 pub mod error;
 pub mod gate;
@@ -83,9 +84,10 @@ pub mod parameter;
 pub mod qubit;
 
 pub use circuit::Circuit;
+pub use control_flow::{Branch, Condition, IfElse};
 pub use dag::{CircuitDag, CircuitLevel, DagEdge, DagNode, NodeIndex, WireId};
 pub use error::{IrError, IrResult};
-pub use gate::{ClassicalCondition, CustomGate, Gate, GateKind, StandardGate};
+pub use gate::{CustomGate, Gate, GateKind, StandardGate};
 pub use instruction::{Instruction, InstructionKind};
 pub use noise::{NoiseModel, NoiseProfile, NoiseRole};
 pub use parameter::ParameterExpression;

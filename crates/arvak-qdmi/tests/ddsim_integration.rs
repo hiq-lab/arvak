@@ -458,3 +458,391 @@ fn test_ddsim_v14_program_roundtrip() {
         arvak_qdmi::QdmiError::DeviceError(ffi::QDMI_ERROR_OUTOFRANGE)
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Property sweep: every device / site / operation property
+// ---------------------------------------------------------------------------
+
+/// Codes a QDMI query may legally return for a *valid* property value.
+fn assert_query_outcome(what: &str, r: &arvak_qdmi::error::Result<Vec<u8>>) {
+    match r {
+        Ok(_) | Err(arvak_qdmi::QdmiError::NotSupported) => {}
+        Err(e) => panic!("{what}: unexpected error {e:?}"),
+    }
+}
+
+#[test]
+fn test_ddsim_device_property_sweep() {
+    let device = require_ddsim!();
+    let session = DeviceSession::open(&device).unwrap();
+    let max = if device.abi() == QdmiAbi::V1_4 {
+        ffi::QDMI_DEVICE_PROPERTY_MAX
+    } else {
+        17
+    };
+    for prop in 0..max {
+        let r = session.raw_query_device_property(prop);
+        eprintln!(
+            "device prop {prop:2}: {}",
+            match &r {
+                Ok(b) => format!("{} bytes", b.len()),
+                Err(e) => format!("{e:?}"),
+            }
+        );
+        assert_query_outcome(&format!("device property {prop}"), &r);
+    }
+    // Required-by-spec properties must be present and well-formed.
+    let name = session
+        .query_device_string(ffi::QDMI_DEVICE_PROPERTY_NAME)
+        .unwrap();
+    assert!(!name.is_empty());
+    let lib = session
+        .query_device_string(ffi::QDMI_DEVICE_PROPERTY_LIBRARYVERSION)
+        .unwrap();
+    eprintln!("LIBRARYVERSION = {lib}");
+    let expected_prefix = if device.abi() == QdmiAbi::V1_4 {
+        "1.4"
+    } else {
+        "1."
+    };
+    assert!(lib.starts_with(expected_prefix), "LIBRARYVERSION {lib}");
+    let status = session
+        .raw_query_device_property(ffi::QDMI_DEVICE_PROPERTY_STATUS)
+        .unwrap();
+    assert_eq!(status.len(), std::mem::size_of::<i32>());
+    let unit = session
+        .query_device_string(ffi::QDMI_DEVICE_PROPERTY_DURATIONUNIT)
+        .unwrap();
+    assert!(
+        ["s", "ms", "us", "ns", "ps"].contains(&unit.as_str()),
+        "unit {unit}"
+    );
+}
+
+#[test]
+fn test_ddsim_invalid_property_values_rejected() {
+    let device = require_ddsim!();
+    let session = DeviceSession::open(&device).unwrap();
+    // Out-of-range values must be rejected, never crash. The spec mandates
+    // INVALIDARGUMENT; accept NOTSUPPORTED too (QDMI 1.3 devices predate
+    // QDMI_IS_INVALID_ENUM_VALUE) but log it.
+    for prop in [-1, 1000, ffi::QDMI_CUSTOM5 + 1, i32::MAX, i32::MIN] {
+        let r = session.raw_query_device_property(prop);
+        eprintln!("device prop {prop}: {r:?}");
+        assert!(r.is_err(), "property {prop} unexpectedly succeeded");
+    }
+}
+
+#[test]
+fn test_ddsim_site_and_operation_sweep() {
+    let device = require_ddsim!();
+    let session = DeviceSession::open(&device).unwrap();
+    let caps = DeviceCapabilities::query(&session).unwrap();
+    assert_eq!(caps.sites.len(), caps.num_qubits);
+
+    // Every site: index present and unique; every site property queryable.
+    let indices = caps.site_indices();
+    let mut seen = std::collections::HashSet::new();
+    for (pos, site) in caps.sites.iter().enumerate() {
+        let props = &caps.site_properties[site];
+        let idx = props.index.expect("SITE_PROPERTY_INDEX is required");
+        assert!(seen.insert(idx), "duplicate site index {idx}");
+        assert_eq!(indices[site], idx);
+        if pos < 4 {
+            for prop in 0..ffi::QDMI_SITE_PROPERTY_MAX {
+                let r = session.raw_query_site_property(site.0 as ffi::QdmiSite, prop);
+                assert_query_outcome(&format!("site {pos} property {prop}"), &r);
+            }
+        }
+    }
+
+    // Every operation: name, qubit and parameter count.
+    for op in &caps.operations {
+        let props = &caps.operation_properties[op];
+        let name = props.name.clone().expect("operation without a name");
+        for prop in 0..ffi::QDMI_OPERATION_PROPERTY_MAX {
+            let r =
+                session.raw_query_operation_property(op.0 as ffi::QdmiOperation, &[], &[], prop);
+            assert_query_outcome(&format!("operation {name} property {prop}"), &r);
+        }
+        let expect_q = match name.as_str() {
+            "h" | "x" | "sx" | "rz" | "u" => Some(1),
+            "cx" | "cz" | "swap" | "rzz" | "crx" => Some(2),
+            "ccx" | "cswap" => Some(3),
+            _ => None,
+        };
+        if let Some(q) = expect_q {
+            assert_eq!(props.num_qubits, Some(q), "QUBITSNUM of {name}");
+        }
+        let expect_p = match name.as_str() {
+            "rz" | "rx" | "p" | "rzz" | "crx" => Some(1),
+            "u" | "u3" => Some(3),
+            "h" | "cx" => Some(0),
+            _ => None,
+        };
+        if let Some(p) = expect_p {
+            assert_eq!(props.num_parameters, Some(p), "PARAMETERSNUM of {name}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buffer negotiation at the FFI boundary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_ddsim_buffer_negotiation() {
+    let device = require_ddsim!();
+    let session = DeviceSession::open(&device).unwrap();
+
+    let needed = session
+        .query_device_property_into(ffi::QDMI_DEVICE_PROPERTY_NAME, &mut [])
+        .unwrap();
+    let name = session
+        .query_device_string(ffi::QDMI_DEVICE_PROPERTY_NAME)
+        .unwrap();
+    assert_eq!(needed, name.len() + 1);
+
+    let mut small = vec![0u8; needed - 1];
+    assert!(matches!(
+        session.query_device_property_into(ffi::QDMI_DEVICE_PROPERTY_NAME, &mut small),
+        Err(arvak_qdmi::QdmiError::InvalidArgument)
+    ));
+
+    // A larger buffer is fine; DDSIM may zero-fill the slack (it is inside
+    // the buffer we handed over, so that is allowed).
+    let mut big = vec![0xEEu8; needed + 32];
+    let got = session
+        .query_device_property_into(ffi::QDMI_DEVICE_PROPERTY_NAME, &mut big)
+        .unwrap();
+    assert_eq!(got, needed);
+    assert_eq!(&big[..needed - 1], name.as_bytes());
+    assert_eq!(big[needed - 1], 0);
+
+    let mut four = [0u8; 4];
+    assert!(matches!(
+        session.query_device_property_into(ffi::QDMI_DEVICE_PROPERTY_QUBITSNUM, &mut four),
+        Err(arvak_qdmi::QdmiError::InvalidArgument)
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Job lifecycle and error paths
+// ---------------------------------------------------------------------------
+
+fn set_shots(job: &arvak_qdmi::session::DeviceJob<'_, '_>, shots: usize) {
+    job.set_parameter(
+        ffi::QDMI_DEVICE_JOB_PARAMETER_SHOTSNUM,
+        &shots.to_ne_bytes(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_ddsim_job_lifecycle_and_errors() {
+    let device = require_ddsim!();
+    let session = DeviceSession::open(&device).unwrap();
+    let job = session.create_job().unwrap();
+
+    assert_eq!(job.check().unwrap(), ffi::QDMI_JOB_STATUS_CREATED);
+    assert!(
+        job.get_results(ffi::QDMI_JOB_RESULT_HISTVALUES).is_err(),
+        "results before submission must fail"
+    );
+    // QDMI 1.4: BADSTATE when no program is set. The QDMI 1.3 DDSIM build
+    // accepts the submission (upstream behaviour), so only log it there.
+    let empty_submit = job.submit();
+    if device.abi() == QdmiAbi::V1_4 {
+        assert!(
+            matches!(empty_submit, Err(arvak_qdmi::QdmiError::BadState)),
+            "submit without a program: {empty_submit:?}"
+        );
+    } else {
+        eprintln!("1.3 DDSIM: submit without program → {empty_submit:?}");
+    }
+    // Continue on a fresh job (the 1.3 one may now be submitted).
+    drop(job);
+    let job = session.create_job().unwrap();
+
+    let program = b"OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[3];\ncreg c[3];\nx q[0];\nx q[2];\nmeasure q -> c;\n";
+    job.set_program(ffi::QDMI_PROGRAM_FORMAT_QASM2, program)
+        .unwrap();
+    set_shots(&job, 77);
+    let shots_prop = job
+        .query_property(ffi::QDMI_DEVICE_JOB_PROPERTY_SHOTSNUM)
+        .unwrap();
+    assert_eq!(
+        usize::from_ne_bytes(shots_prop[..8].try_into().unwrap()),
+        77
+    );
+    let id = job.id().unwrap();
+    assert!(!id.is_empty());
+
+    job.submit().unwrap();
+    // Timeout is in seconds (QDMI spec); a 1 s bound is plenty for DDSIM.
+    job.wait(1).unwrap();
+    assert_eq!(job.check().unwrap(), ffi::QDMI_JOB_STATUS_DONE);
+
+    // Deterministic |101>: clbit 0 is the rightmost character.
+    let hist = job.histogram().unwrap();
+    assert_eq!(hist, vec![("101".to_string(), 77)]);
+    match job.program_shots(0) {
+        Ok(shots) => {
+            assert_eq!(shots.len(), 77);
+            assert!(shots.iter().all(|s| s == "101"));
+        }
+        // The QDMI 1.3 DDSIM build has no per-shot results.
+        Err(arvak_qdmi::QdmiError::NotSupported) if device.abi() == QdmiAbi::V1_3 => {}
+        Err(e) => panic!("SHOTS result: {e:?}"),
+    }
+
+    // Statevector results require shots == 0.
+    assert!(
+        job.get_results(ffi::QDMI_JOB_RESULT_STATEVECTORDENSE)
+            .is_err()
+    );
+    // Changing the program after submission is a state error.
+    assert!(
+        job.set_program(ffi::QDMI_PROGRAM_FORMAT_QASM2, program)
+            .is_err()
+    );
+}
+
+#[test]
+fn test_ddsim_statevector_with_zero_shots() {
+    let device = require_ddsim!();
+    let session = DeviceSession::open(&device).unwrap();
+    let job = session.create_job().unwrap();
+    // H on q0 of 2 qubits: amplitudes 1/sqrt2 at |00> and |01>.
+    let program = b"OPENQASM 3;\nqubit[2] q;\nh q[0];\n";
+    job.set_program(ffi::QDMI_PROGRAM_FORMAT_QASM3, program)
+        .unwrap();
+    set_shots(&job, 0);
+    job.submit().unwrap();
+    job.wait(5).unwrap();
+    let buf = job
+        .get_results(ffi::QDMI_JOB_RESULT_STATEVECTORDENSE)
+        .unwrap();
+    let amps: Vec<f64> = buf
+        .chunks_exact(8)
+        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(amps.len(), 8, "4 complex amplitudes");
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let expected = [h, 0.0, h, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for (a, e) in amps.iter().zip(expected) {
+        assert!((a - e).abs() < 1e-9, "amplitudes {amps:?}");
+    }
+    let probs: Vec<f64> = job
+        .get_results(ffi::QDMI_JOB_RESULT_PROBABILITIESDENSE)
+        .unwrap()
+        .chunks_exact(8)
+        .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!((probs[0] - 0.5).abs() < 1e-9 && (probs[1] - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn test_ddsim_invalid_program_fails_cleanly() {
+    let device = require_ddsim!();
+    let session = DeviceSession::open(&device).unwrap();
+    let job = session.create_job().unwrap();
+    let r = job
+        .set_program(ffi::QDMI_PROGRAM_FORMAT_QASM3, b"this is not qasm")
+        .and_then(|()| job.submit())
+        .and_then(|()| job.wait(5));
+    let status = job.check().unwrap();
+    eprintln!("invalid program: {r:?}, status {status}");
+    assert!(
+        r.is_err() || status == ffi::QDMI_JOB_STATUS_FAILED,
+        "an unparsable program must not report success"
+    );
+    assert!(job.histogram().is_err());
+}
+
+#[test]
+fn test_ddsim_v14_multi_program_job() {
+    let device = require_ddsim!();
+    if device.abi() != QdmiAbi::V1_4 {
+        return;
+    }
+    let session = DeviceSession::open(&device).unwrap();
+    let job = session.create_job().unwrap();
+    let p0: &[u8] = b"OPENQASM 3;\nqubit[2] q;\nbit[2] c;\nx q[0];\nc = measure q;\n";
+    let p1: &[u8] = b"OPENQASM 3;\nqubit[2] q;\nbit[2] c;\nx q[1];\nc = measure q;\n";
+    match job.set_programs(ffi::QDMI_PROGRAM_FORMAT_QASM3, &[p0, p1]) {
+        Ok(()) => {}
+        Err(arvak_qdmi::QdmiError::NotSupported) => {
+            eprintln!("DDSIM does not support program lists — skipping");
+            return;
+        }
+        Err(e) => panic!("set_programs: {e:?}"),
+    }
+    set_shots(&job, 20);
+    job.submit().unwrap();
+    job.wait(5).unwrap();
+    assert_eq!(
+        job.program_histogram(0).unwrap(),
+        vec![("01".to_string(), 20)]
+    );
+    assert_eq!(
+        job.program_histogram(1).unwrap(),
+        vec![("10".to_string(), 20)]
+    );
+    assert!(matches!(
+        job.program_histogram(2),
+        Err(arvak_qdmi::QdmiError::DeviceError(
+            ffi::QDMI_ERROR_OUTOFRANGE
+        ))
+    ));
+    assert_eq!(job.get_program(1).unwrap().last(), Some(&0));
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_ddsim_concurrent_sessions_and_jobs() {
+    let Some(path) = ddsim_device_path() else {
+        return;
+    };
+    let shared = std::sync::Arc::new(require_ddsim!());
+    let handles: Vec<_> = (0..8usize)
+        .map(|t| {
+            let shared = std::sync::Arc::clone(&shared);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for i in 0..10usize {
+                    // Alternate between the shared handle and a fresh load so
+                    // loader init/finalize races with live sessions.
+                    let own;
+                    let device: &QdmiDevice = if (t + i) % 2 == 0 {
+                        &shared
+                    } else {
+                        own = QdmiDevice::load(Path::new(&path), "MQT_DDSIM").unwrap();
+                        &own
+                    };
+                    let session = DeviceSession::open(device).unwrap();
+                    let job = session.create_job().unwrap();
+                    let prog = format!(
+                        "OPENQASM 3;\nqubit[3] q;\nbit[3] c;\nx q[{}];\nc = measure q;\n",
+                        t % 3
+                    );
+                    job.set_program(ffi::QDMI_PROGRAM_FORMAT_QASM3, prog.as_bytes())
+                        .unwrap();
+                    set_shots(&job, 10 + i);
+                    job.submit().unwrap();
+                    job.wait(30).unwrap();
+                    let hist = job.histogram().unwrap();
+                    let mut key = ['0'; 3];
+                    key[2 - t % 3] = '1';
+                    assert_eq!(hist, vec![(key.iter().collect::<String>(), 10 + i)]);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+}

@@ -422,6 +422,29 @@ fn instruction_to_view(instruction: &Instruction) -> OperationView {
         InstructionKind::NoiseChannel { model, role } => {
             (format!("noise_{role}"), format!("N({})", model.name()))
         }
+        InstructionKind::IfElse(block) => {
+            let cond = match &block.condition {
+                arvak_ir::Condition::Bit { clbit, value } => {
+                    format!("c{}=={}", clbit.0, u8::from(*value))
+                }
+                arvak_ir::Condition::Register { clbits, value } => format!(
+                    "c[{}]=={value}",
+                    clbits
+                        .iter()
+                        .map(|c| c.0.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            };
+            (
+                "if_else".to_string(),
+                format!(
+                    "if({cond}) {{{} op}} else {{{} op}}",
+                    block.true_body.len(),
+                    block.false_body.len()
+                ),
+            )
+        }
     };
 
     OperationView {

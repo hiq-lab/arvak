@@ -41,8 +41,22 @@ impl GlobalState {
     }
 }
 
-/// Initialize global state. Returns `false` if already initialized.
+/// Initialize global state, or start a new lifecycle after [`finalize`].
+///
+/// Returns `false` if the device was already initialized and not finalized
+/// (a tolerated repeat call). The global state itself is created once and
+/// never replaced (handles into it may still be held by a caller); a
+/// re-initialization clears all sessions and jobs of the previous lifecycle.
 pub fn initialize() -> bool {
+    if let Some(gs) = GLOBAL.get() {
+        if !gs.finalized.load(Ordering::Acquire) {
+            return false;
+        }
+        gs.sessions.blocking_write().clear();
+        gs.jobs.blocking_write().clear();
+        gs.finalized.store(false, Ordering::Release);
+        return true;
+    }
     GLOBAL
         .set(GlobalState {
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -59,11 +73,23 @@ pub fn initialize() -> bool {
         .is_ok()
 }
 
+/// Finalize: drop all sessions and jobs and reject further calls until the
+/// next [`initialize`]. Returns `false` if the device was not initialized.
+pub fn finalize() -> bool {
+    let Some(gs) = get() else {
+        return false;
+    };
+    gs.finalized.store(true, Ordering::Release);
+    gs.sessions.blocking_write().clear();
+    gs.jobs.blocking_write().clear();
+    true
+}
+
 /// Get the global state, or `None` if not initialized or finalized.
 pub fn get() -> Option<&'static GlobalState> {
     GLOBAL
         .get()
-        .filter(|s| !s.finalized.load(Ordering::Relaxed))
+        .filter(|s| !s.finalized.load(Ordering::Acquire))
 }
 
 // ---------------------------------------------------------------------------

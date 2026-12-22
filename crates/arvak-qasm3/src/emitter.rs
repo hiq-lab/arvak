@@ -1,10 +1,11 @@
 //! QASM3 emitter for serializing circuits.
 
 use arvak_ir::{
-    Circuit, GateKind, Instruction, InstructionKind, ParameterExpression, StandardGate,
+    Circuit, ClbitId, Condition, Gate, GateKind, IfElse, Instruction, InstructionKind,
+    ParameterExpression, StandardGate,
 };
 
-use crate::error::ParseResult;
+use crate::error::{ParseError, ParseResult};
 
 /// Emit a circuit as QASM3 source code.
 pub fn emit(circuit: &Circuit) -> ParseResult<String> {
@@ -25,11 +26,56 @@ pub fn emit_qasm2(circuit: &Circuit) -> ParseResult<String> {
     emitter.emit_circuit(circuit)
 }
 
+/// Visit every gate of `ops`, including gates inside `if`/`else` bodies.
+fn for_each_gate<'a>(ops: impl IntoIterator<Item = &'a Instruction>, f: &mut dyn FnMut(&'a Gate)) {
+    for inst in ops {
+        match &inst.kind {
+            InstructionKind::Gate(g) => f(g),
+            InstructionKind::IfElse(b) => for_each_gate(b.true_body.iter().chain(&b.false_body), f),
+            _ => {}
+        }
+    }
+}
+
+/// Visit every block condition in program order (outer before inner).
+fn for_each_condition<'a>(
+    ops: impl IntoIterator<Item = &'a Instruction>,
+    f: &mut dyn FnMut(&'a Condition),
+) {
+    for inst in ops {
+        if let InstructionKind::IfElse(b) = &inst.kind {
+            f(&b.condition);
+            for_each_condition(b.true_body.iter().chain(&b.false_body), f);
+        }
+    }
+}
+
+/// How a register condition's bits are spelled in QASM3.
+fn register_operand(clbits: &[ClbitId], num_clbits: usize) -> Option<String> {
+    let first = clbits.first()?.0;
+    let contiguous = clbits
+        .iter()
+        .enumerate()
+        .all(|(i, c)| u32::try_from(i).is_ok_and(|i| c.0 == first + i));
+    if !contiguous {
+        return None;
+    }
+    if first == 0 && clbits.len() == num_clbits {
+        Some("c".into())
+    } else {
+        Some(format!("c[{}:{}]", first, clbits[clbits.len() - 1].0))
+    }
+}
+
 /// QASM3 emitter.
 struct Emitter {
     output: String,
-    // TODO: Use indent field for nested structure formatting
+    /// Current block nesting (indentation level).
     indent: usize,
+    /// Hoisted `let` aliases for non-contiguous register conditions.
+    aliases: Vec<(Vec<ClbitId>, String)>,
+    /// Number of classical bits in the circuit.
+    num_clbits: usize,
 }
 
 #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
@@ -38,10 +84,13 @@ impl Emitter {
         Self {
             output: String::new(),
             indent: 0,
+            aliases: Vec::new(),
+            num_clbits: 0,
         }
     }
 
     fn emit_circuit(&mut self, circuit: &Circuit) -> ParseResult<String> {
+        self.num_clbits = circuit.num_clbits();
         // Version and standard gate library
         self.writeln("OPENQASM 3.0;");
         self.writeln("include \"stdgates.inc\";");
@@ -61,8 +110,38 @@ impl Emitter {
             self.writeln(&format!("bit[{num_clbits}] c;"));
         }
 
+        // Register conditions over non-contiguous bits read an alias.
+        let ops: Vec<&Instruction> = circuit.dag().topological_ops().map(|(_, i)| i).collect();
+        let mut aliases: Vec<(Vec<ClbitId>, String)> = Vec::new();
+        for_each_condition(ops.iter().copied(), &mut |cond| {
+            if let Condition::Register { clbits, .. } = cond {
+                if register_operand(clbits, num_clbits).is_none()
+                    && !aliases.iter().any(|(bits, _)| bits == clbits)
+                {
+                    let name = format!("_cond{}", aliases.len());
+                    aliases.push((clbits.clone(), name));
+                }
+            }
+        });
+        for (bits, name) in &aliases {
+            let set = bits
+                .iter()
+                .map(|c| c.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.writeln(&format!("let {name} = c[{{{set}}}];"));
+        }
+        self.aliases = aliases;
+
         if num_qubits > 0 || num_clbits > 0 {
             self.writeln("");
+        }
+
+        // Global phase (OpenQASM 3 builtin). QASM 2 has no equivalent; the
+        // phase is unobservable for uncontrolled execution.
+        let phase = circuit.dag().global_phase();
+        if phase != 0.0 {
+            self.writeln(&format!("gphase({});", emit_constant(phase)?));
         }
 
         // Instructions
@@ -87,20 +166,19 @@ impl Emitter {
         let mut needs_prx = false;
         let mut needs_ecr = false;
 
-        for (_, inst) in circuit.dag().topological_ops() {
-            if let InstructionKind::Gate(gate) = &inst.kind {
-                match &gate.kind {
-                    GateKind::Standard(StandardGate::SXdg) => needs_sxdg = true,
-                    GateKind::Standard(StandardGate::ISwap) => needs_iswap = true,
-                    GateKind::Standard(StandardGate::RXX(_)) => needs_rxx = true,
-                    GateKind::Standard(StandardGate::RYY(_)) => needs_ryy = true,
-                    GateKind::Standard(StandardGate::RZZ(_)) => needs_rzz = true,
-                    GateKind::Standard(StandardGate::PRX(_, _)) => needs_prx = true,
-                    GateKind::Standard(StandardGate::ECR) => needs_ecr = true,
-                    _ => {}
-                }
-            }
-        }
+        for_each_gate(
+            circuit.dag().topological_ops().map(|(_, i)| i),
+            &mut |gate| match &gate.kind {
+                GateKind::Standard(StandardGate::SXdg) => needs_sxdg = true,
+                GateKind::Standard(StandardGate::ISwap) => needs_iswap = true,
+                GateKind::Standard(StandardGate::RXX(_)) => needs_rxx = true,
+                GateKind::Standard(StandardGate::RYY(_)) => needs_ryy = true,
+                GateKind::Standard(StandardGate::RZZ(_)) => needs_rzz = true,
+                GateKind::Standard(StandardGate::PRX(_, _)) => needs_prx = true,
+                GateKind::Standard(StandardGate::ECR) => needs_ecr = true,
+                _ => {}
+            },
+        );
 
         let any = needs_sxdg
             || needs_iswap
@@ -158,7 +236,7 @@ impl Emitter {
         match &instruction.kind {
             InstructionKind::Gate(gate) => {
                 let name = self.emit_gate_name(&gate.kind);
-                let params = self.emit_gate_params(&gate.kind);
+                let params = emit_gate_params(&gate.kind)?;
                 let qubits = self.emit_qubits(&instruction.qubits);
 
                 if params.is_empty() {
@@ -167,6 +245,8 @@ impl Emitter {
                     self.writeln(&format!("{name}({params}) {qubits};"));
                 }
             }
+
+            InstructionKind::IfElse(block) => self.emit_if_else(block)?,
 
             InstructionKind::Measure => {
                 let qubits = self.emit_qubits(&instruction.qubits);
@@ -220,6 +300,55 @@ impl Emitter {
         Ok(())
     }
 
+    fn emit_if_else(&mut self, block: &IfElse) -> ParseResult<()> {
+        let cond = self.emit_condition(&block.condition)?;
+        self.writeln(&format!("if ({cond}) {{"));
+        self.indent += 1;
+        for inst in &block.true_body {
+            self.emit_instruction(inst)?;
+        }
+        self.indent -= 1;
+        if block.false_body.is_empty() {
+            self.writeln("}");
+        } else {
+            self.writeln("} else {");
+            self.indent += 1;
+            for inst in &block.false_body {
+                self.emit_instruction(inst)?;
+            }
+            self.indent -= 1;
+            self.writeln("}");
+        }
+        Ok(())
+    }
+
+    /// Spell a condition: `c[i]`, `!c[i]`, `c == v`, `c[a:b] == v`, or
+    /// `_condk == v` for a hoisted alias. `&&` is never written (Qiskit's
+    /// importer rejects it).
+    fn emit_condition(&self, cond: &Condition) -> ParseResult<String> {
+        Ok(match cond {
+            Condition::Bit { clbit, value: true } => format!("c[{}]", clbit.0),
+            Condition::Bit {
+                clbit,
+                value: false,
+            } => format!("!c[{}]", clbit.0),
+            Condition::Register { clbits, value } => {
+                let operand = match register_operand(clbits, self.num_clbits) {
+                    Some(op) => op,
+                    None => self
+                        .aliases
+                        .iter()
+                        .find(|(bits, _)| bits == clbits)
+                        .map(|(_, name)| name.clone())
+                        .ok_or_else(|| {
+                            ParseError::Generic("internal: missing condition alias".into())
+                        })?,
+                };
+                format!("{operand} == {value}")
+            }
+        })
+    }
+
     fn emit_gate_name(&self, kind: &GateKind) -> String {
         match kind {
             GateKind::Standard(std) => match std {
@@ -262,67 +391,6 @@ impl Emitter {
         }
     }
 
-    fn emit_gate_params(&self, kind: &GateKind) -> String {
-        match kind {
-            GateKind::Standard(std) => {
-                let params = std.parameters();
-                if params.is_empty() {
-                    String::new()
-                } else {
-                    params
-                        .iter()
-                        .map(|p| self.emit_param(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            }
-            GateKind::Custom(custom) => custom
-                .params
-                .iter()
-                .map(|p| self.emit_param(p))
-                .collect::<Vec<_>>()
-                .join(", "),
-        }
-    }
-
-    #[allow(clippy::only_used_in_recursion, clippy::self_only_used_in_recursion)]
-    fn emit_param(&self, param: &ParameterExpression) -> String {
-        match param {
-            ParameterExpression::Constant(v) => {
-                // Check if close to common fractions of pi
-                let pi = std::f64::consts::PI;
-                if (*v - pi).abs() < 1e-10 {
-                    "pi".into()
-                } else if (*v - pi / 2.0).abs() < 1e-10 {
-                    "pi/2".into()
-                } else if (*v - pi / 4.0).abs() < 1e-10 {
-                    "pi/4".into()
-                } else if (*v + pi / 2.0).abs() < 1e-10 {
-                    "-pi/2".into()
-                } else if (*v + pi / 4.0).abs() < 1e-10 {
-                    "-pi/4".into()
-                } else {
-                    format_angle(*v)
-                }
-            }
-            ParameterExpression::Symbol(name) => name.clone(),
-            ParameterExpression::Pi => "pi".into(),
-            ParameterExpression::Neg(e) => format!("-({})", self.emit_param(e)),
-            ParameterExpression::Add(a, b) => {
-                format!("({} + {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Sub(a, b) => {
-                format!("({} - {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Mul(a, b) => {
-                format!("({} * {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Div(a, b) => {
-                format!("({} / {})", self.emit_param(a), self.emit_param(b))
-            }
-        }
-    }
-
     fn emit_qubits(&self, qubits: &[arvak_ir::QubitId]) -> String {
         qubits
             .iter()
@@ -354,6 +422,7 @@ impl Emitter {
 /// QASM 2.0 emitter.
 struct Qasm2Emitter {
     output: String,
+    num_clbits: usize,
 }
 
 #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
@@ -361,7 +430,54 @@ impl Qasm2Emitter {
     fn new() -> Self {
         Self {
             output: String::new(),
+            num_clbits: 0,
         }
+    }
+
+    /// OpenQASM 2 can only express `if(creg==int) <op>;`: a condition on
+    /// the whole classical register, no `else`, one gate per line. A body
+    /// that measures would change the register between lines, so only gates
+    /// are accepted.
+    fn emit_if_else(&mut self, block: &IfElse) -> ParseResult<()> {
+        let unsupported = |why: &str| {
+            ParseError::Unsupported(format!("feed-forward not expressible in OpenQASM 2: {why}"))
+        };
+        if !block.false_body.is_empty() {
+            return Err(unsupported("if/else with an else branch"));
+        }
+        let value = match &block.condition {
+            Condition::Register { clbits, value }
+                if clbits.len() == self.num_clbits
+                    && clbits
+                        .iter()
+                        .enumerate()
+                        .all(|(i, c)| u32::try_from(i).is_ok_and(|i| c.0 == i)) =>
+            {
+                *value
+            }
+            Condition::Bit { clbit, value } if self.num_clbits == 1 && clbit.0 == 0 => {
+                u64::from(*value)
+            }
+            _ => {
+                return Err(unsupported(
+                    "the condition does not compare the whole classical register",
+                ));
+            }
+        };
+        for inst in &block.true_body {
+            let InstructionKind::Gate(gate) = &inst.kind else {
+                return Err(unsupported(&format!("'{}' inside the body", inst.name())));
+            };
+            let name = self.emit_gate_name(&gate.kind);
+            let params = emit_gate_params(&gate.kind)?;
+            let qubits = self.emit_qubits(&inst.qubits);
+            if params.is_empty() {
+                self.writeln(&format!("if(c=={value}) {name} {qubits};"));
+            } else {
+                self.writeln(&format!("if(c=={value}) {name}({params}) {qubits};"));
+            }
+        }
+        Ok(())
     }
 
     fn emit_circuit(&mut self, circuit: &Circuit) -> ParseResult<String> {
@@ -370,16 +486,16 @@ impl Qasm2Emitter {
         let mut needs_ecr = false;
         let mut needs_iswap = false;
 
-        for (_, inst) in circuit.dag().topological_ops() {
-            if let InstructionKind::Gate(gate) = &inst.kind {
-                match &gate.kind {
-                    GateKind::Standard(StandardGate::PRX(_, _)) => needs_prx = true,
-                    GateKind::Standard(StandardGate::ECR) => needs_ecr = true,
-                    GateKind::Standard(StandardGate::ISwap) => needs_iswap = true,
-                    _ => {}
-                }
-            }
-        }
+        for_each_gate(
+            circuit.dag().topological_ops().map(|(_, i)| i),
+            &mut |gate| match &gate.kind {
+                GateKind::Standard(StandardGate::PRX(_, _)) => needs_prx = true,
+                GateKind::Standard(StandardGate::ECR) => needs_ecr = true,
+                GateKind::Standard(StandardGate::ISwap) => needs_iswap = true,
+                _ => {}
+            },
+        );
+        self.num_clbits = circuit.num_clbits();
 
         // Header
         self.writeln("OPENQASM 2.0;");
@@ -437,7 +553,7 @@ impl Qasm2Emitter {
         match &instruction.kind {
             InstructionKind::Gate(gate) => {
                 let name = self.emit_gate_name(&gate.kind);
-                let params = self.emit_gate_params(&gate.kind);
+                let params = emit_gate_params(&gate.kind)?;
                 let qubits = self.emit_qubits(&instruction.qubits);
 
                 if params.is_empty() {
@@ -446,6 +562,8 @@ impl Qasm2Emitter {
                     self.writeln(&format!("{name}({params}) {qubits};"));
                 }
             }
+
+            InstructionKind::IfElse(block) => self.emit_if_else(block)?,
 
             InstructionKind::Measure => {
                 if instruction.qubits.len() == 1 {
@@ -538,67 +656,6 @@ impl Qasm2Emitter {
         }
     }
 
-    fn emit_gate_params(&self, kind: &GateKind) -> String {
-        // Reuse the same parameter emission logic as QASM3.
-        match kind {
-            GateKind::Standard(std) => {
-                let params = std.parameters();
-                if params.is_empty() {
-                    String::new()
-                } else {
-                    params
-                        .iter()
-                        .map(|p| self.emit_param(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            }
-            GateKind::Custom(custom) => custom
-                .params
-                .iter()
-                .map(|p| self.emit_param(p))
-                .collect::<Vec<_>>()
-                .join(", "),
-        }
-    }
-
-    #[allow(clippy::only_used_in_recursion, clippy::self_only_used_in_recursion)]
-    fn emit_param(&self, param: &ParameterExpression) -> String {
-        match param {
-            ParameterExpression::Constant(v) => {
-                let pi = std::f64::consts::PI;
-                if (*v - pi).abs() < 1e-10 {
-                    "pi".into()
-                } else if (*v - pi / 2.0).abs() < 1e-10 {
-                    "pi/2".into()
-                } else if (*v - pi / 4.0).abs() < 1e-10 {
-                    "pi/4".into()
-                } else if (*v + pi / 2.0).abs() < 1e-10 {
-                    "-pi/2".into()
-                } else if (*v + pi / 4.0).abs() < 1e-10 {
-                    "-pi/4".into()
-                } else {
-                    format_angle(*v)
-                }
-            }
-            ParameterExpression::Symbol(name) => name.clone(),
-            ParameterExpression::Pi => "pi".into(),
-            ParameterExpression::Neg(e) => format!("-({})", self.emit_param(e)),
-            ParameterExpression::Add(a, b) => {
-                format!("({} + {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Sub(a, b) => {
-                format!("({} - {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Mul(a, b) => {
-                format!("({} * {})", self.emit_param(a), self.emit_param(b))
-            }
-            ParameterExpression::Div(a, b) => {
-                format!("({} / {})", self.emit_param(a), self.emit_param(b))
-            }
-        }
-    }
-
     fn emit_qubits(&self, qubits: &[arvak_ir::QubitId]) -> String {
         qubits
             .iter()
@@ -611,6 +668,66 @@ impl Qasm2Emitter {
         self.output.push_str(line);
         self.output.push('\n');
     }
+}
+
+fn emit_gate_params(kind: &GateKind) -> ParseResult<String> {
+    let params: Vec<&ParameterExpression> = match kind {
+        GateKind::Standard(std) => std.parameters(),
+        GateKind::Custom(custom) => custom.params.iter().collect(),
+    };
+    Ok(params
+        .into_iter()
+        .map(emit_param)
+        .collect::<ParseResult<Vec<_>>>()?
+        .join(", "))
+}
+
+/// Emit a parameter expression.
+///
+/// Expressions without symbols are folded to a single literal, so that
+/// emit → parse → emit is a fixed point (the parser stores `-0.5` as
+/// `Neg(0.5)`, and compiler passes build `θ / 2` trees) and the value is
+/// written exactly once. Values within 1e-10 of ±π, ±π/2, ±π/4 are written
+/// symbolically. Non-finite values have no QASM spelling and are rejected.
+fn emit_param(param: &ParameterExpression) -> ParseResult<String> {
+    if let Some(v) = param.as_f64() {
+        return emit_constant(v);
+    }
+    Ok(match param {
+        ParameterExpression::Symbol(name) => name.clone(),
+        ParameterExpression::Neg(e) => format!("-({})", emit_param(e)?),
+        ParameterExpression::Add(a, b) => format!("({} + {})", emit_param(a)?, emit_param(b)?),
+        ParameterExpression::Sub(a, b) => format!("({} - {})", emit_param(a)?, emit_param(b)?),
+        ParameterExpression::Mul(a, b) => format!("({} * {})", emit_param(a)?, emit_param(b)?),
+        ParameterExpression::Div(a, b) => format!("({} / {})", emit_param(a)?, emit_param(b)?),
+        // Constant/Pi always evaluate; a division by zero lands here.
+        ParameterExpression::Constant(_) | ParameterExpression::Pi => {
+            return Err(ParseError::Generic(format!(
+                "parameter expression {param:?} has no finite value"
+            )));
+        }
+    })
+}
+
+fn emit_constant(v: f64) -> ParseResult<String> {
+    if !v.is_finite() {
+        return Err(ParseError::Generic(format!(
+            "non-finite gate parameter {v} cannot be written as OpenQASM"
+        )));
+    }
+    let pi = std::f64::consts::PI;
+    let snapped = [
+        (pi, "pi"),
+        (pi / 2.0, "pi/2"),
+        (pi / 4.0, "pi/4"),
+        (-pi, "-pi"),
+        (-pi / 2.0, "-pi/2"),
+        (-pi / 4.0, "-pi/4"),
+    ]
+    .iter()
+    .find(|(target, _)| (v - target).abs() < 1e-10)
+    .map(|(_, text)| (*text).to_string());
+    Ok(snapped.unwrap_or_else(|| format_angle(v)))
 }
 
 /// Format an angle so that parsing it back yields the identical `f64`.

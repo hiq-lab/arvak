@@ -352,7 +352,9 @@ Located in `adapters/arvak-adapter-ibm/`.
 **Features:**
 - IBM Quantum cloud access
 - Multiple backend selection
-- Dynamic circuits support (planned)
+- Dynamic circuits: advertises `"dynamic_circuits"` and submits if/else
+  feed-forward as OpenQASM 3 (covered by a payload unit test; not yet run on
+  hardware)
 
 **Configuration:**
 ```rust

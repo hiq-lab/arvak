@@ -450,7 +450,17 @@ jobs:
         env:
           DDSIM_QDMI_DEVICE_PATH: ${{ steps.ddsim.outputs.path }}
           DDSIM_EXPECTED_ABI: ${{ matrix.qdmi }}
-        run: cargo test -p arvak-qdmi --test ddsim_integration -- --nocapture
+        run: |
+          cargo test -p arvak-qdmi --test ddsim_integration -- --nocapture
+          # End-to-end: Arvak-compiled circuits on DDSIM vs. Arvak's own
+          # simulator (random circuits, several coupling maps, levels 0-3).
+          cargo test -p arvak-qdmi --test ddsim_e2e -- --nocapture
+          # Classical feed-forward (if/else): the forms DDSIM executes match
+          # the Arvak oracle; the forms its parser rejects fail loudly.
+          cargo test -p arvak-qdmi --test ddsim_feed_forward -- --nocapture
+          # Exactly-once initialize/finalize across shared handles, and
+          # malformed-device robustness (mock device, no DDSIM needed).
+          cargo test -p arvak-qdmi --test loader_lifecycle --test loader_robustness
 
       - name: Summary
         if: always()

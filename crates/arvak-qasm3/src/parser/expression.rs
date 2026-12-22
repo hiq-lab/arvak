@@ -64,10 +64,16 @@ impl Parser {
             return Ok(Expression::Neg(Box::new(expr)));
         }
         if self.consume(&Token::Not) {
-            // TODO: Logical NOT (!) has different semantics than arithmetic negation (-).
-            // This is a known simplification.
+            // Logical not. Only meaningful on classical bits (conditions);
+            // as a gate angle it is rejected during lowering.
             let expr = self.parse_unary_expr()?;
-            return Ok(Expression::Neg(Box::new(expr)));
+            return Ok(Expression::Not(Box::new(expr)));
+        }
+        if self.check(&Token::Tilde) {
+            return Err(ParseError::Unsupported(format!(
+                "operator '~' (line {})",
+                self.peek_line()
+            )));
         }
         self.parse_primary_expr()
     }
@@ -119,7 +125,11 @@ impl Parser {
                     self.expect(Token::RParen)?;
                     Ok(Expression::FnCall { name, args })
                 } else {
-                    Ok(Expression::Identifier(name))
+                    let mut expr = Expression::Identifier(name);
+                    while self.check(&Token::LBracket) {
+                        expr = self.parse_index_suffix(expr)?;
+                    }
+                    Ok(expr)
                 }
             }
             Token::LParen => {
@@ -134,6 +144,43 @@ impl Parser {
                 found: token.to_string(),
             }),
         }
+    }
+
+    /// Parse `[i]`, `[a:b]` or `[{i, j, ...}]` after `target`.
+    fn parse_index_suffix(&mut self, target: Expression) -> ParseResult<Expression> {
+        self.expect(Token::LBracket)?;
+        let target = Box::new(target);
+        let expr = if self.consume(&Token::LBrace) {
+            let mut indices = vec![self.parse_expression()?];
+            while self.consume(&Token::Comma) {
+                indices.push(self.parse_expression()?);
+            }
+            self.expect(Token::RBrace)?;
+            Expression::IndexSet { target, indices }
+        } else {
+            let first = self.parse_expression()?;
+            if self.consume(&Token::Colon) {
+                let end = self.parse_expression()?;
+                if self.check(&Token::Colon) {
+                    return Err(ParseError::Unsupported(format!(
+                        "slice with a step (line {})",
+                        self.peek_line()
+                    )));
+                }
+                Expression::Slice {
+                    target,
+                    start: Box::new(first),
+                    end: Box::new(end),
+                }
+            } else {
+                Expression::Index {
+                    target,
+                    index: Box::new(first),
+                }
+            }
+        };
+        self.expect(Token::RBracket)?;
+        Ok(expr)
     }
 
     /// Peek at binary operator.

@@ -526,9 +526,16 @@ pub struct QdmiOperation {
 // - `QDMI_job_wait` timeout is `size_t` (not `c_ulong`)
 // - `QDMI_job_check` writes to `QDMI_Job_Status*` (c_int)
 
+// Linking: `build.rs` emits `cargo:rustc-link-lib=dylib=$QDMI_LIB_NAME`
+// (default `qdmi`) and a search path / rpath from `$QDMI_LIB_DIR`, so the
+// adapter can link against any QDMI driver library, e.g. MQT Core's
+// `mqt-core-qdmi-driver`.
+//
+// QDMI client ABI: 1.4 by default (`get_results` takes a program index,
+// programs are set with `QDMI_job_set_programs`, the PROGRAMFORMAT/PROGRAM
+// job parameters are gone). Enable `qdmi-client-v1-3` for a 1.2/1.3 driver.
 #[cfg(feature = "system-qdmi")]
-#[link(name = "qdmi")]
-extern "C" {
+unsafe extern "C" {
     // ── Session management ──────────────────────────────────────────────────
 
     /// Allocate a new QDMI session.
@@ -638,20 +645,42 @@ extern "C" {
     /// Check the current status of a job (non-blocking).
     pub fn QDMI_job_check(job: *mut QdmiJob, status: *mut c_int) -> c_int;
 
-    /// Wait for a job to complete (blocking).
+    /// Wait for a job to reach a terminal state (blocking).
     ///
-    /// `timeout` is in milliseconds. Pass 0 for infinite wait.
+    /// `timeout` is in **seconds** (all QDMI versions). Pass 0 for infinite wait.
     pub fn QDMI_job_wait(job: *mut QdmiJob, timeout: usize) -> c_int;
 
-    /// Get results from a completed job.
+    /// Get results of program `program_index` of a completed job (QDMI 1.4).
     ///
     /// Uses the buffer-query pattern.
+    #[cfg(not(feature = "qdmi-client-v1-3"))]
+    pub fn QDMI_job_get_results(
+        job: *mut QdmiJob,
+        program_index: usize,
+        result_type: c_int,
+        size: usize,
+        data: *mut c_void,
+        size_ret: *mut usize,
+    ) -> c_int;
+
+    /// Get results from a completed job (QDMI 1.2/1.3: no program index).
+    #[cfg(feature = "qdmi-client-v1-3")]
     pub fn QDMI_job_get_results(
         job: *mut QdmiJob,
         result_type: c_int,
         size: usize,
         data: *mut c_void,
         size_ret: *mut usize,
+    ) -> c_int;
+
+    /// Set the job's programs (QDMI 1.4). Text programs end with one `'\0'`.
+    #[cfg(not(feature = "qdmi-client-v1-3"))]
+    pub fn QDMI_job_set_programs(
+        job: *mut QdmiJob,
+        format: c_int,
+        count: usize,
+        sizes: *const usize,
+        programs: *const *const c_void,
     ) -> c_int;
 
     /// Cancel a running job.
@@ -807,6 +836,40 @@ pub unsafe fn c_str_to_string(ptr: *const c_char) -> Option<String> {
 pub type QdmiResult<T> = Result<T, QdmiStatus>;
 
 /// Check QDMI status and convert to Result.
+/// `QDMI_job_get_results` for the first program, independent of the client ABI.
+///
+/// # Safety
+/// Same contract as `QDMI_job_get_results`.
+#[cfg(feature = "system-qdmi")]
+pub unsafe fn job_get_results_first(
+    job: *mut QdmiJob,
+    result_type: c_int,
+    size: usize,
+    data: *mut c_void,
+    size_ret: *mut usize,
+) -> c_int {
+    #[cfg(not(feature = "qdmi-client-v1-3"))]
+    {
+        unsafe { QDMI_job_get_results(job, 0, result_type, size, data, size_ret) }
+    }
+    #[cfg(feature = "qdmi-client-v1-3")]
+    {
+        unsafe { QDMI_job_get_results(job, result_type, size, data, size_ret) }
+    }
+}
+
+/// Split a QDMI string result (`HISTKEYS`, `SHOTS`): comma-separated per the
+/// spec; NUL-separated lists from older devices are accepted too.
+pub fn split_result_keys(buf: &[u8]) -> Vec<String> {
+    let end = buf.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let text = String::from_utf8_lossy(&buf[..end]);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let sep = if text.contains('\0') { '\0' } else { ',' };
+    text.split(sep).map(str::to_string).collect()
+}
+
 pub fn check_status(status: c_int) -> QdmiResult<()> {
     let s = QdmiStatus::from(status);
     if s.is_success() { Ok(()) } else { Err(s) }

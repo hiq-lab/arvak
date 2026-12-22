@@ -70,6 +70,10 @@ pub enum ParseError {
     #[error("Circuit error: {0}")]
     CircuitError(#[from] arvak_ir::IrError),
 
+    /// A construct outside the supported OpenQASM 3 subset.
+    #[error("Unsupported: {0}")]
+    Unsupported(String),
+
     /// Generic parse error.
     #[error("Parse error: {0}")]
     Generic(String),

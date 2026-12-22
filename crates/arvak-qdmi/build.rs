@@ -47,6 +47,11 @@ fn main() {
         if let Some(define) = define {
             cmd.arg(define);
         }
+        // Extra flags, e.g. `-fsanitize=address` to run the loader tests
+        // under AddressSanitizer (see the header of tests/loader_robustness.rs).
+        if let Ok(extra) = env::var("MOCK_QDMI_CFLAGS") {
+            cmd.args(extra.split_whitespace());
+        }
         let status = cmd.status().expect("failed to invoke C compiler");
 
         assert!(
@@ -58,6 +63,7 @@ fn main() {
         println!("cargo:rustc-env={env_var}={}", so_path.display());
     }
 
+    println!("cargo:rerun-if-env-changed=MOCK_QDMI_CFLAGS");
     // Re-run if the mock device source changes.
     println!("cargo:rerun-if-changed={mock_src}");
 }

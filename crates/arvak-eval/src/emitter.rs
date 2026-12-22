@@ -202,7 +202,7 @@ impl EmitterAnalyzer {
         let mut gate_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut total_gates = 0usize;
 
-        for (_idx, inst) in dag.topological_ops() {
+        for inst in crate::ops::leaf_ops(dag) {
             if let InstructionKind::Gate(gate) = &inst.kind {
                 let name = gate.name().to_string();
                 *gate_counts.entry(name).or_insert(0) += 1;
@@ -542,5 +542,29 @@ mod tests {
 
         // (0 native + 6 decomposition cost) / 2 total = 3.0
         assert!(report.coverage.estimated_expansion > 1.0);
+    }
+    /// Gates inside `if`/`else` bodies are part of native coverage.
+    #[test]
+    fn test_coverage_includes_if_else_bodies() {
+        let qasm = r"
+OPENQASM 3.0;
+qubit[3] q;
+bit[2] c;
+h q[0];
+measure q[0] -> c[0];
+if (c[0]) { ccx q[0], q[1], q[2]; cx q[1], q[2]; cx q[0], q[1]; rz(0.3) q[2]; }
+";
+        let circuit = arvak_qasm3::parse(qasm).unwrap();
+        let caps = Capabilities::iqm("test", 20);
+        let report = EmitterAnalyzer::analyze(circuit.dag(), &EmitTarget::Iqm, &caps).unwrap();
+        // h + ccx + cx + cx + rz
+        assert_eq!(report.coverage.total_gates, 5);
+        assert!(
+            report
+                .gate_materializations
+                .iter()
+                .any(|g| g.gate_name == "ccx" && g.count == 1)
+        );
+        assert!(report.coverage.native_coverage < 1.0);
     }
 }

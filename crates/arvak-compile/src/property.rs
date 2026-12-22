@@ -435,6 +435,174 @@ impl CouplingMap {
         Some(path)
     }
 
+    /// SWAPs on coupling edges that move every logical qubit from its
+    /// position in `from` to its position in `to` (token swapping on a BFS
+    /// spanning tree).
+    ///
+    /// `from` and `to` must map the same logical qubits. Positions without a
+    /// logical qubit (ancillas) are free tokens and may end anywhere
+    /// unmapped. Repeatedly a leaf `v` of the remaining tree is fixed: the
+    /// token whose target is `v` (or, for an unmapped target, the nearest
+    /// free token) is bubbled to `v` along the unique tree path, and `v` is
+    /// removed. Fixed leaves are never touched again, so the result is exact
+    /// and uses at most `n·(n−1)/2` SWAPs. Fails with
+    /// [`CompileError::RoutingFailed`] if a qubit would have to cross
+    /// between disconnected components.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn permutation_swaps(
+        &self,
+        from: &Layout,
+        to: &Layout,
+    ) -> crate::error::CompileResult<Vec<(u32, u32)>> {
+        use crate::error::CompileError;
+        use std::collections::VecDeque;
+
+        let n = self.num_qubits as usize;
+        let bad = |what: String| CompileError::PassFailed {
+            name: "permutation_swaps".into(),
+            reason: what,
+        };
+        if from.len() != to.len() {
+            return Err(bad("layouts map different numbers of qubits".into()));
+        }
+        let mut occupant: Vec<Option<QubitId>> = vec![None; n];
+        let mut target_of: Vec<Option<QubitId>> = vec![None; n];
+        let mut pos_of: FxHashMap<QubitId, usize> = FxHashMap::default();
+        for (l, p) in from.iter() {
+            let p = p as usize;
+            if p >= n {
+                return Err(bad(format!("physical qubit {p} outside the coupling map")));
+            }
+            occupant[p] = Some(l);
+            pos_of.insert(l, p);
+        }
+        for (l, p) in to.iter() {
+            let p = p as usize;
+            if p >= n || !pos_of.contains_key(&l) {
+                return Err(bad(format!("logical qubit {} not in both layouts", l.0)));
+            }
+            target_of[p] = Some(l);
+        }
+
+        // BFS spanning forest.
+        let mut tree: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut component = vec![usize::MAX; n];
+        for root in 0..n {
+            if component[root] != usize::MAX {
+                continue;
+            }
+            component[root] = root;
+            let mut queue = VecDeque::from([root]);
+            while let Some(u) = queue.pop_front() {
+                for v in self.neighbors(u as u32) {
+                    let v = v as usize;
+                    if v < n && component[v] == usize::MAX {
+                        component[v] = root;
+                        tree[u].push(v);
+                        tree[v].push(u);
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        for (l, p) in to.iter() {
+            let cur = pos_of[&l];
+            if component[cur] != component[p as usize] {
+                return Err(CompileError::RoutingFailed {
+                    qubit1: cur as u32,
+                    qubit2: p,
+                });
+            }
+        }
+
+        let mut alive = vec![true; n];
+        let mut degree: Vec<usize> = tree.iter().map(Vec::len).collect();
+        let mut leaves: VecDeque<usize> = (0..n).filter(|&v| degree[v] <= 1).collect();
+        let mut swaps = Vec::new();
+
+        // Path from `a` to `b` within the alive part of the tree.
+        let tree_path = |a: usize, b: usize, alive: &[bool]| -> Vec<usize> {
+            let mut prev = vec![usize::MAX; n];
+            prev[a] = a;
+            let mut queue = VecDeque::from([a]);
+            while let Some(u) = queue.pop_front() {
+                if u == b {
+                    break;
+                }
+                for &v in &tree[u] {
+                    if alive[v] && prev[v] == usize::MAX {
+                        prev[v] = u;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            let mut path = vec![b];
+            let mut cur = b;
+            while cur != a {
+                cur = prev[cur];
+                path.push(cur);
+            }
+            path.reverse();
+            path
+        };
+
+        while let Some(v) = leaves.pop_front() {
+            if !alive[v] {
+                continue;
+            }
+            // Where does the token that belongs at `v` currently sit?
+            let source = match target_of[v] {
+                Some(l) => Some(pos_of[&l]),
+                None if occupant[v].is_none() => None,
+                None => {
+                    // Nearest free token in the remaining tree.
+                    let mut seen = vec![false; n];
+                    seen[v] = true;
+                    let mut queue = VecDeque::from([v]);
+                    let mut found = None;
+                    while let Some(u) = queue.pop_front() {
+                        if occupant[u].is_none() {
+                            found = Some(u);
+                            break;
+                        }
+                        for &w in &tree[u] {
+                            if alive[w] && !seen[w] {
+                                seen[w] = true;
+                                queue.push_back(w);
+                            }
+                        }
+                    }
+                    Some(found.ok_or_else(|| bad("no free position to restore".into()))?)
+                }
+            };
+            if let Some(u) = source {
+                if u != v {
+                    let path = tree_path(u, v, &alive);
+                    for w in path.windows(2) {
+                        let (a, b) = (w[0], w[1]);
+                        occupant.swap(a, b);
+                        for p in [a, b] {
+                            if let Some(l) = occupant[p] {
+                                pos_of.insert(l, p);
+                            }
+                        }
+                        swaps.push((a as u32, b as u32));
+                    }
+                }
+            }
+            alive[v] = false;
+            for &w in &tree[v] {
+                if alive[w] {
+                    degree[w] -= 1;
+                    if degree[w] <= 1 {
+                        leaves.push_back(w);
+                    }
+                }
+            }
+        }
+        Ok(swaps)
+    }
+
     /// BFS fallback for shortest-path reconstruction.
     fn shortest_path_bfs(&self, from: u32, to: u32) -> Option<Vec<u32>> {
         let mut predecessor: FxHashMap<u32, u32> = FxHashMap::default();

@@ -6,6 +6,17 @@ from arvak.integrations import IntegrationRegistry, FrameworkIntegration
 from typing import List, Any
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _restore_real_integrations():
+    """These tests clear the process-global registry; restore the real
+    integrations afterwards so later tests (arvak.get_integration(...)) in
+    the same process still see qiskit/cirq/... ."""
+    saved = dict(IntegrationRegistry._integrations)
+    yield
+    IntegrationRegistry._integrations.clear()
+    IntegrationRegistry._integrations.update(saved)
+
+
 class MockIntegration(FrameworkIntegration):
     """Mock integration for testing."""
 

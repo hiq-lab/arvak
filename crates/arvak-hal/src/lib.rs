@@ -133,12 +133,16 @@ pub mod job;
 pub mod plugin;
 pub mod registry;
 pub mod result;
+pub mod validation;
 
 pub use auth::{CachedToken, EnvTokenProvider, OidcAuth, OidcConfig, TokenProvider};
 pub use backend::{Backend, BackendAvailability, BackendConfig, BackendFactory, ValidationResult};
-pub use capability::{Capabilities, GateSet, NoiseProfile, Topology, TopologyKind};
+pub use capability::{
+    Capabilities, FEATURE_DYNAMIC_CIRCUITS, GateSet, NoiseProfile, Topology, TopologyKind,
+};
 pub use error::{HalError, HalResult};
 pub use job::{Job, JobId, JobStatus};
 pub use plugin::{BackendPlugin, PluginInfo};
 pub use registry::BackendRegistry;
 pub use result::{Counts, ExecutionResult};
+pub use validation::check_dynamic_circuits;

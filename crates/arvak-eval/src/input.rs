@@ -127,7 +127,7 @@ fn extract_metrics(circuit: &Circuit) -> StructuralMetrics {
     let mut barriers = 0usize;
     let mut has_parameters = false;
 
-    for (_idx, inst) in dag.topological_ops() {
+    for inst in crate::ops::leaf_ops(dag) {
         match &inst.kind {
             InstructionKind::Gate(gate) => {
                 let name = gate.name().to_string();
@@ -254,5 +254,26 @@ cx q[2], q[3];
         assert_eq!(analysis.structural_metrics.num_qubits, 4);
         assert_eq!(analysis.structural_metrics.single_qubit_gates, 1);
         assert_eq!(analysis.structural_metrics.two_qubit_gates, 3);
+    }
+    /// Gates inside `if`/`else` bodies count toward the structural metrics.
+    #[test]
+    fn test_metrics_include_if_else_bodies() {
+        let qasm = r"
+OPENQASM 3.0;
+qubit[3] q;
+bit[2] c;
+h q[0];
+measure q[0] -> c[0];
+if (c[0]) { ccx q[0], q[1], q[2]; cx q[1], q[2]; cx q[0], q[1]; rz(0.3) q[2]; }
+";
+        let m = InputAnalysis::analyze(qasm).unwrap().structural_metrics;
+        assert_eq!(m.total_ops, 6);
+        assert_eq!(m.single_qubit_gates, 2); // h, rz
+        assert_eq!(m.two_qubit_gates, 2); // cx, cx
+        assert_eq!(m.multi_qubit_gates, 1); // ccx
+        assert_eq!(m.measurements, 1);
+        assert_eq!(m.gate_counts.get("ccx"), Some(&1));
+        assert_eq!(m.gate_counts.get("cx"), Some(&2));
+        assert_eq!(m.gate_counts.get("rz"), Some(&1));
     }
 }

@@ -9,8 +9,13 @@
 //!
 //! Found by property-based fuzzing (2026-07-08): a bare `ccx` compiled at
 //! optimization level 0 produced CX gates on uncoupled qubit pairs.
+//!
+//! Multi-qubit measurements (as emitted by `Circuit::measure_all`) are split
+//! into one single-qubit measurement per qubit for the same reason: SABRE
+//! rejected them ("cannot route 3-qubit measure") and would have treated a
+//! 2-qubit measure as an entangling gate that needs adjacent qubits.
 
-use arvak_ir::{CircuitDag, GateKind, InstructionKind};
+use arvak_ir::{CircuitDag, GateKind, Instruction, InstructionKind};
 
 use crate::error::{CompileError, CompileResult};
 use crate::pass::{Pass, PassKind};
@@ -29,9 +34,15 @@ impl Pass for Unroll3q {
         PassKind::Transformation
     }
 
-    fn run(&self, dag: &mut CircuitDag, _properties: &mut PropertySet) -> CompileResult<()> {
-        let needs_unroll = dag.topological_ops().any(|(_, inst)| {
-            matches!(&inst.kind, InstructionKind::Gate(_)) && inst.qubits.len() >= 3
+    fn run(&self, dag: &mut CircuitDag, properties: &mut PropertySet) -> CompileResult<()> {
+        // Bodies first: wide gates and measurements inside `if`/`else`
+        // blocks must be expanded too, so routing never sees a wide op.
+        crate::control_flow::run_on_blocks(self, dag, properties)?;
+
+        let needs_unroll = dag.topological_ops().any(|(_, inst)| match &inst.kind {
+            InstructionKind::Gate(_) => inst.qubits.len() >= 3,
+            InstructionKind::Measure => inst.qubits.len() >= 2,
+            _ => false,
         });
         if !needs_unroll {
             return Ok(());
@@ -63,7 +74,13 @@ impl Pass for Unroll3q {
                 _ => None,
             };
 
-            if let Some(std_gate) = wide_standard {
+            if matches!(inst.kind, InstructionKind::Measure) && inst.qubits.len() >= 2 {
+                for (q, c) in inst.qubits.iter().zip(&inst.clbits) {
+                    new_dag
+                        .apply(Instruction::measure(*q, *c))
+                        .map_err(CompileError::Ir)?;
+                }
+            } else if let Some(std_gate) = wide_standard {
                 let steps = decompose_to_simpler(&std_gate, &inst.qubits).ok_or_else(|| {
                     CompileError::PassFailed {
                         name: "Unroll3q".into(),

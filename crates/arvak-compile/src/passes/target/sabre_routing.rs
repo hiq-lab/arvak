@@ -67,7 +67,15 @@ struct TwoQubitGate {
     q1: QubitId,
     /// Index in the gate list.
     index: usize,
+    /// For each operand, the nearest earlier non-routed op (1q gate,
+    /// measure, reset, barrier, ...) on that qubit. The gate may only run
+    /// once these are emitted; since an op is emitted only after every
+    /// earlier op on its wires, that covers the whole wire history.
+    fences: [Option<usize>; 2],
 }
+
+/// Emitted physical instructions, final layout and routing SWAPs.
+type SabreOutput = (Vec<Instruction>, Layout, Vec<(u32, u32)>);
 
 /// Run one direction of the SABRE algorithm.
 ///
@@ -80,10 +88,10 @@ fn sabre_pass(
     coupling_map: &CouplingMap,
     extended_set_weight: f64,
     extended_set_size: usize,
-) -> CompileResult<(Vec<Instruction>, Layout, usize)> {
+) -> CompileResult<SabreOutput> {
     let mut layout = initial_layout.clone();
     let mut emitted: Vec<Instruction> = Vec::new();
-    let mut swap_count: usize = 0;
+    let mut routing_swaps: Vec<(u32, u32)> = Vec::new();
 
     // SABRE routes 2q operations and schedules 1q operations and barriers
     // around them; anything else wider would be silently dropped from the
@@ -91,15 +99,19 @@ fn sabre_pass(
     // before routing.
     if let Some(wide) = ops
         .iter()
-        .find(|inst| !inst.is_barrier() && inst.qubits.len() >= 3)
+        .find(|inst| inst.is_gate() && inst.qubits.len() >= 3 || inst.is_if_else())
     {
         return Err(CompileError::PassFailed {
             name: "SabreRouting".into(),
-            reason: format!(
-                "cannot route {}-qubit {}; run Unroll3q before routing",
-                wide.qubits.len(),
-                wide.name()
-            ),
+            reason: if wide.is_if_else() {
+                "internal: if/else block inside a SABRE segment".into()
+            } else {
+                format!(
+                    "cannot route {}-qubit {}; run Unroll3q before routing",
+                    wide.qubits.len(),
+                    wide.name()
+                )
+            },
         });
     }
 
@@ -112,17 +124,24 @@ fn sabre_pass(
     let mut two_qubit_gates: Vec<TwoQubitGate> = Vec::new();
     let mut gate_index_map: Vec<Option<usize>> = vec![None; num_ops];
 
-    // Barriers are scheduling fences, not routable gates: they never get
-    // SWAPs and are emitted once every earlier op on their qubits is out.
-    let barriers: Vec<usize> = (0..num_ops).filter(|&i| ops[i].is_barrier()).collect();
+    // Non-routed ops (1q gates, measure/reset, barriers) are scheduled
+    // around the routed gates; track the latest one per qubit so each 2q
+    // gate knows which of them must be emitted first.
+    let mut last_unrouted: FxHashMap<QubitId, usize> = FxHashMap::default();
 
     for (i, inst) in ops.iter().enumerate() {
-        if inst.qubits.len() == 2 && !inst.is_barrier() {
+        // Only two-qubit gates are routed; barriers and multi-qubit
+        // measurements are scheduled like 1q ops.
+        if inst.is_gate() && inst.qubits.len() == 2 {
             let tq_idx = two_qubit_gates.len();
             two_qubit_gates.push(TwoQubitGate {
                 q0: inst.qubits[0],
                 q1: inst.qubits[1],
                 index: i,
+                fences: [
+                    last_unrouted.get(&inst.qubits[0]).copied(),
+                    last_unrouted.get(&inst.qubits[1]).copied(),
+                ],
             });
             gate_index_map[i] = Some(tq_idx);
             qubit_gate_list
@@ -133,6 +152,10 @@ fn sabre_pass(
                 .entry(inst.qubits[1])
                 .or_default()
                 .push(tq_idx);
+        } else {
+            for &q in &inst.qubits {
+                last_unrouted.insert(q, i);
+            }
         }
     }
 
@@ -150,7 +173,7 @@ fn sabre_pass(
                 .collect::<CompileResult<Vec<_>>>()?;
             emitted.push(remapped);
         }
-        return Ok((emitted, layout, 0));
+        return Ok((emitted, layout, routing_swaps));
     }
 
     // Track which two-qubit gate is "next" on each qubit.
@@ -166,8 +189,9 @@ fn sabre_pass(
     // Track which original ops have been emitted.
     let mut emitted_ops = vec![false; num_ops];
 
-    // A gate is ready when it is next on both of its qubits and no
-    // unemitted barrier on those qubits precedes it.
+    // A gate is ready when it is next on both of its qubits and every
+    // earlier non-routed op on those qubits (1q gate, barrier, measure —
+    // which may itself wait on a clbit dependency) has been emitted.
     let is_gate_ready = |tq_idx: usize,
                          qubit_gate_cursor: &FxHashMap<QubitId, usize>,
                          resolved: &[bool],
@@ -181,10 +205,7 @@ fn sabre_pass(
         let cursor_q1 = qubit_gate_cursor.get(&gate.q1).copied().unwrap_or(0);
         let list_q0 = &qubit_gate_list[&gate.q0];
         let list_q1 = &qubit_gate_list[&gate.q1];
-        let fenced = barriers.iter().take_while(|&&b| b < gate.index).any(|&b| {
-            !emitted_ops[b]
-                && (ops[b].qubits.contains(&gate.q0) || ops[b].qubits.contains(&gate.q1))
-        });
+        let fenced = gate.fences.iter().flatten().any(|&j| !emitted_ops[j]);
         !fenced
             && cursor_q0 < list_q0.len()
             && list_q0[cursor_q0] == tq_idx
@@ -208,10 +229,14 @@ fn sabre_pass(
                 continue;
             }
             let inst = &ops[i];
-            let blocked = inst
-                .qubits
-                .iter()
-                .any(|q| (0..i).any(|j| !emitted_ops[j] && ops[j].qubits.contains(q)));
+            // Dependencies run along qubit AND clbit wires: two
+            // measurements on different qubits that write the same clbit
+            // must keep their order (the last write wins).
+            let blocked = (0..i).any(|j| {
+                !emitted_ops[j]
+                    && (inst.qubits.iter().any(|q| ops[j].qubits.contains(q))
+                        || inst.clbits.iter().any(|c| ops[j].clbits.contains(c)))
+            });
             if blocked {
                 continue;
             }
@@ -325,9 +350,17 @@ fn sabre_pass(
             }
         }
 
-        // If the front layer is empty, we're done.
+        // If the front layer is empty, we're done — unless emitting
+        // non-routed ops just released fenced gates.
         if front_layer.is_empty() {
-            break;
+            emit_ready_1q_ops(&mut emitted, &mut emitted_ops, &layout)?;
+            front_layer = (0..two_qubit_gates.len())
+                .filter(|&t| is_gate_ready(t, &qubit_gate_cursor, &resolved, &emitted_ops))
+                .collect();
+            if front_layer.is_empty() {
+                break;
+            }
+            continue;
         }
 
         if progressed {
@@ -360,7 +393,7 @@ fn sabre_pass(
                     QubitId(w[1]),
                 ));
                 layout.swap(w[0], w[1]);
-                swap_count += 1;
+                routing_swaps.push((w[0], w[1]));
             }
             decay.fill(1.0);
             swaps_since_progress = 0;
@@ -476,7 +509,7 @@ fn sabre_pass(
             QubitId(sp2),
         ));
         layout.swap(sp1, sp2);
-        swap_count += 1;
+        routing_swaps.push((sp1, sp2));
         decay[sp1 as usize] += DECAY_STEP;
         decay[sp2 as usize] += DECAY_STEP;
         swaps_since_progress += 1;
@@ -494,7 +527,68 @@ fn sabre_pass(
         });
     }
 
-    Ok((emitted, layout, swap_count))
+    Ok((emitted, layout, routing_swaps))
+}
+
+/// Route a sequence that may contain `if`/`else` blocks.
+///
+/// Blocks are routing fences: the straight-line segments between them are
+/// routed with [`sabre_pass`] (which may reorder independent ops within a
+/// segment), and each block is emitted strictly between the segment before
+/// and the segment after, so a block can never be reordered against the
+/// measurement that feeds it. Bodies are routed recursively from the layout
+/// at block entry and closed by a SWAP network restoring it.
+fn sabre_route_seq(
+    ops: &[Instruction],
+    layout: &mut Layout,
+    coupling_map: &CouplingMap,
+    extended_set_weight: f64,
+    extended_set_size: usize,
+) -> CompileResult<crate::control_flow::RoutedSeq> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut swaps = Vec::new();
+    let mut segment: Vec<Instruction> = Vec::new();
+    let flush = |segment: &mut Vec<Instruction>,
+                 layout: &mut Layout,
+                 out: &mut Vec<Instruction>,
+                 swaps: &mut Vec<(u32, u32)>|
+     -> CompileResult<()> {
+        if segment.is_empty() {
+            return Ok(());
+        }
+        let (emitted, new_layout, seg_swaps) = sabre_pass(
+            segment,
+            layout,
+            coupling_map,
+            extended_set_weight,
+            extended_set_size,
+        )?;
+        *layout = new_layout;
+        out.extend(emitted);
+        swaps.extend(seg_swaps);
+        segment.clear();
+        Ok(())
+    };
+    for inst in ops {
+        if inst.is_if_else() {
+            flush(&mut segment, layout, &mut out, &mut swaps)?;
+            let routed =
+                crate::control_flow::route_block(inst, layout, coupling_map, &mut |body, l| {
+                    sabre_route_seq(
+                        body,
+                        l,
+                        coupling_map,
+                        extended_set_weight,
+                        extended_set_size,
+                    )
+                })?;
+            out.push(routed);
+        } else {
+            segment.push(inst.clone());
+        }
+    }
+    flush(&mut segment, layout, &mut out, &mut swaps)?;
+    Ok((out, swaps))
 }
 
 impl Pass for SabreRouting {
@@ -536,9 +630,10 @@ impl Pass for SabreRouting {
         // final layout are different from the forward pass). For correctness,
         // we use only the forward pass. The forward heuristic with lookahead
         // already produces good results.
-        let (chosen_ops, fwd_layout, _fwd_swaps) = sabre_pass(
+        let mut fwd_layout = layout_l0.clone();
+        let (chosen_ops, _fwd_swaps) = sabre_route_seq(
             &ops,
-            &layout_l0,
+            &mut fwd_layout,
             coupling_map,
             self.extended_set_weight,
             self.extended_set_size,
@@ -554,7 +649,9 @@ impl Pass for SabreRouting {
         for p in 0..coupling_map.num_qubits() {
             new_dag.add_qubit(QubitId(p));
         }
-        for clbit in dag.clbits().collect::<Vec<_>>() {
+        let mut clbits: Vec<_> = dag.clbits().collect();
+        clbits.sort_unstable();
+        for clbit in clbits {
             new_dag.add_clbit(clbit);
         }
 

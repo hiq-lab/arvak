@@ -55,36 +55,97 @@ macro_rules! qdmi_guard {
     };
 }
 
+/// Like `qdmi_guard!` for the `void` functions (`session_free`, `job_free`).
+macro_rules! qdmi_guard_void {
+    ($body:expr) => {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body));
+    };
+}
+
+/// The QDMI version this build implements (`QDMI_DEVICE_PROPERTY_LIBRARYVERSION`).
+#[cfg(not(feature = "qdmi-v1-3"))]
+const QDMI_LIBRARY_VERSION: &[u8] = b"1.4.0\0";
+#[cfg(feature = "qdmi-v1-3")]
+const QDMI_LIBRARY_VERSION: &[u8] = b"1.3.2\0";
+
+/// Device version (`QDMI_DEVICE_PROPERTY_VERSION`): the crate version.
+const DEVICE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+
+/// Operation handles start here so they never collide with site handles.
+const OPERATION_HANDLE_BASE: usize = 0x1000;
+
+/// `(qubits, parameters)` of a gate by its OpenQASM / Arvak name.
+///
+/// The gRPC `BackendInfo` only carries a flat gate-name list, so the arity
+/// is derived from the name. Unknown names report `None` (→ NOTSUPPORTED)
+/// instead of a guess.
+pub fn gate_arity(name: &str) -> Option<(usize, usize)> {
+    Some(match name {
+        "id" | "i" | "x" | "y" | "z" | "h" | "s" | "sdg" | "t" | "tdg" | "sx" | "sxdg"
+        | "measure" | "reset" => (1, 0),
+        "rx" | "ry" | "rz" | "p" | "u1" | "phase" => (1, 1),
+        "prx" | "r" | "u2" => (1, 2),
+        "u" | "u3" => (1, 3),
+        "cx" | "cnot" | "cy" | "cz" | "ch" | "swap" | "iswap" | "ecr" | "dcx" | "cs" | "csdg"
+        | "csx" => (2, 0),
+        "crx" | "cry" | "crz" | "cp" | "cu1" | "rxx" | "ryy" | "rzz" | "rzx" | "xx" => (2, 1),
+        "xx_plus_yy" | "xx_minus_yy" => (2, 2),
+        "cu3" => (2, 3),
+        "cu" => (2, 4),
+        "ccx" | "toffoli" | "cswap" | "fredkin" | "ccz" | "rccx" => (3, 0),
+        _ => return None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Two-phase query helper
 // ---------------------------------------------------------------------------
 
-/// Handle the two-phase buffer query pattern.
+/// Handle the two-phase buffer query pattern (QDMI spec):
 ///
-/// If `value` is null, write the required size to `size_ret` and return SUCCESS.
-/// If `value` is non-null, copy the data into the buffer.
+/// - `size_ret`, if non-null, always receives the size of the value;
+/// - `value == NULL` is a size probe;
+/// - a non-null `value` with `size` smaller than the value is
+///   `QDMI_ERROR_INVALIDARGUMENT` and nothing is written.
 unsafe fn write_query_result(
     data: &[u8],
     size: usize,
     value: *mut c_void,
     size_ret: *mut usize,
 ) -> c_int {
-    if value.is_null() {
-        // Phase 1: size probe
-        if !size_ret.is_null() {
-            *size_ret = data.len();
-        }
-        return ffi::QDMI_SUCCESS;
-    }
-    // Phase 2: data read
-    if size < data.len() {
-        return ffi::QDMI_ERROR_OUTOFRANGE;
-    }
-    std::ptr::copy_nonoverlapping(data.as_ptr(), value.cast::<u8>(), data.len());
     if !size_ret.is_null() {
         *size_ret = data.len();
     }
+    if value.is_null() {
+        return ffi::QDMI_SUCCESS;
+    }
+    if size < data.len() {
+        return ffi::QDMI_ERROR_INVALIDARGUMENT;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), value.cast::<u8>(), data.len());
     ffi::QDMI_SUCCESS
+}
+
+/// Bytes of a slice of plain values (handles, ints) for a query result.
+fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {
+    // SAFETY: `T` is a plain `Copy` value type (pointers / integers); viewing
+    // its storage as bytes is sound for the slice's lifetime.
+    unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
+}
+
+/// Look up an *initialized* session: unknown handle → INVALIDARGUMENT,
+/// not yet `session_init`-ed → BADSTATE (QDMI: queries and jobs "may only be
+/// called after the session has been initialized").
+fn initialized_session(
+    sessions: &std::collections::HashMap<usize, session::ArvakSession>,
+    handle: *mut c_void,
+) -> Result<&session::ArvakSession, c_int> {
+    let id = state::handle_to_id(handle).ok_or(ffi::QDMI_ERROR_INVALIDARGUMENT)?;
+    let sess = sessions.get(&id).ok_or(ffi::QDMI_ERROR_INVALIDARGUMENT)?;
+    if sess.client.is_none() {
+        return Err(ffi::QDMI_ERROR_BADSTATE);
+    }
+    Ok(sess)
 }
 
 // ===========================================================================
@@ -101,22 +162,18 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_initialize() -> c_int {
             )
             .try_init();
 
-        if state::initialize() {
-            tracing::info!("arvak-qdmi-device initialized");
-            ffi::QDMI_SUCCESS
-        } else {
-            // Already initialized — that's fine per QDMI spec
-            ffi::QDMI_SUCCESS
-        }
+        // First initialization, a tolerated repeat call, or a new lifecycle
+        // after `finalize` (which used to leave the device dead forever).
+        state::initialize();
+        tracing::info!("arvak-qdmi-device initialized");
+        ffi::QDMI_SUCCESS
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ARVAK_QDMI_device_finalize() -> c_int {
     qdmi_guard!({
-        if let Some(gs) = state::get() {
-            gs.finalized
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        if state::finalize() {
             tracing::info!("arvak-qdmi-device finalized");
             ffi::QDMI_SUCCESS
         } else {
@@ -132,6 +189,9 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_finalize() -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ARVAK_QDMI_device_session_alloc(session_out: *mut *mut c_void) -> c_int {
     qdmi_guard!({
+        if session_out.is_null() {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
         let Some(gs) = state::get() else {
             return ffi::QDMI_ERROR_BADSTATE;
         };
@@ -149,6 +209,15 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_alloc(session_out: *mut *mut 
     })
 }
 
+/// Decode a session parameter string: NUL-terminated (spec) or raw UTF-8.
+unsafe fn param_string(value: *const c_void, size: usize) -> Option<String> {
+    let bytes = slice::from_raw_parts(value.cast::<u8>(), size);
+    match CStr::from_bytes_until_nul(bytes) {
+        Ok(c) => c.to_str().ok().map(str::to_owned),
+        Err(_) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ARVAK_QDMI_device_session_set_parameter(
     session: *mut c_void,
@@ -163,53 +232,40 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_set_parameter(
         let Some(id) = state::handle_to_id(session) else {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         };
-
-        if value.is_null() || size == 0 {
+        if ffi::is_invalid_enum_value(param, ffi::QDMI_DEVICE_SESSION_PARAMETER_MAX) {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         }
-        let bytes = slice::from_raw_parts(value.cast::<u8>(), size);
-        let Ok(s) = CStr::from_bytes_until_nul(bytes).map(|c| c.to_string_lossy().into_owned())
-        else {
-            // Try as raw string without nul terminator
-            let Ok(s) = std::str::from_utf8(bytes) else {
-                return ffi::QDMI_ERROR_INVALIDARGUMENT;
-            };
-            let val = s.to_string();
-            return gs.runtime.block_on(async {
-                let mut sessions = gs.sessions.write().await;
-                let Some(sess) = sessions.get_mut(&id) else {
-                    return ffi::QDMI_ERROR_INVALIDARGUMENT;
-                };
-                match param {
-                    ffi::QDMI_DEVICE_SESSION_PARAMETER_BASEURL => {
-                        sess.server_url = Some(val);
-                        ffi::QDMI_SUCCESS
-                    }
-                    ffi::QDMI_DEVICE_SESSION_PARAMETER_TOKEN => {
-                        sess.token = Some(val);
-                        ffi::QDMI_SUCCESS
-                    }
-                    _ => ffi::QDMI_ERROR_INVALIDARGUMENT,
-                }
-            });
-        };
+        let supported = matches!(
+            param,
+            ffi::QDMI_DEVICE_SESSION_PARAMETER_BASEURL | ffi::QDMI_DEVICE_SESSION_PARAMETER_TOKEN
+        );
+        if !value.is_null() && size == 0 {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
 
         gs.runtime.block_on(async {
             let mut sessions = gs.sessions.write().await;
             let Some(sess) = sessions.get_mut(&id) else {
                 return ffi::QDMI_ERROR_INVALIDARGUMENT;
             };
-            match param {
-                ffi::QDMI_DEVICE_SESSION_PARAMETER_BASEURL => {
-                    sess.server_url = Some(s);
-                    ffi::QDMI_SUCCESS
-                }
-                ffi::QDMI_DEVICE_SESSION_PARAMETER_TOKEN => {
-                    sess.token = Some(s);
-                    ffi::QDMI_SUCCESS
-                }
-                _ => ffi::QDMI_ERROR_INVALIDARGUMENT,
+            if !supported {
+                return ffi::QDMI_ERROR_NOTSUPPORTED;
             }
+            if value.is_null() {
+                return ffi::QDMI_SUCCESS; // support check only
+            }
+            if sess.client.is_some() {
+                return ffi::QDMI_ERROR_BADSTATE; // already initialized
+            }
+            let Some(s) = param_string(value, size) else {
+                return ffi::QDMI_ERROR_INVALIDARGUMENT;
+            };
+            if param == ffi::QDMI_DEVICE_SESSION_PARAMETER_BASEURL {
+                sess.server_url = Some(s);
+            } else {
+                sess.token = Some(s);
+            }
+            ffi::QDMI_SUCCESS
         })
     })
 }
@@ -229,6 +285,9 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_init(session: *mut c_void) ->
             let Some(sess) = sessions.get_mut(&id) else {
                 return ffi::QDMI_ERROR_INVALIDARGUMENT;
             };
+            if sess.client.is_some() {
+                return ffi::QDMI_ERROR_BADSTATE; // may only be initialized once
+            }
             match sess.connect().await {
                 Ok(()) => ffi::QDMI_SUCCESS,
                 Err(e) => {
@@ -240,24 +299,19 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_init(session: *mut c_void) ->
     })
 }
 
+/// `void PREFIX_QDMI_device_session_free(session)` — frees the session and
+/// all its jobs. Unknown or null handles are ignored.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ARVAK_QDMI_device_session_free(session: *mut c_void) -> c_int {
-    qdmi_guard!({
-        let Some(gs) = state::get() else {
-            return ffi::QDMI_ERROR_BADSTATE;
+pub unsafe extern "C" fn ARVAK_QDMI_device_session_free(session: *mut c_void) {
+    qdmi_guard_void!({
+        let (Some(gs), Some(id)) = (state::get(), state::handle_to_id(session)) else {
+            return;
         };
-        let Some(id) = state::handle_to_id(session) else {
-            return ffi::QDMI_ERROR_INVALIDARGUMENT;
-        };
-
         gs.runtime.block_on(async {
-            // Remove session
             gs.sessions.write().await.remove(&id);
-            // Remove all jobs belonging to this session
             gs.jobs.write().await.retain(|_, j| j.session_id != id);
         });
-        ffi::QDMI_SUCCESS
-    })
+    });
 }
 
 // ===========================================================================
@@ -276,104 +330,91 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_query_device_property(
         let Some(gs) = state::get() else {
             return ffi::QDMI_ERROR_BADSTATE;
         };
-        let Some(id) = state::handle_to_id(session) else {
+        if ffi::is_invalid_enum_value(prop, ffi::QDMI_DEVICE_PROPERTY_MAX) {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
-        };
+        }
 
         gs.runtime.block_on(async {
             let sessions = gs.sessions.read().await;
-            let Some(sess) = sessions.get(&id) else {
-                return ffi::QDMI_ERROR_INVALIDARGUMENT;
+            let sess = match initialized_session(&sessions, session) {
+                Ok(s) => s,
+                Err(code) => return code,
             };
+            let num_qubits = sess
+                .active_backend
+                .as_ref()
+                .map_or(0usize, |b| b.max_qubits as usize);
 
             match prop {
                 ffi::QDMI_DEVICE_PROPERTY_NAME => {
-                    let data = b"arvak\0";
-                    write_query_result(data, size, value, size_ret)
+                    write_query_result(b"arvak\0", size, value, size_ret)
                 }
                 ffi::QDMI_DEVICE_PROPERTY_VERSION => {
-                    let data = b"2.0.0\0";
-                    write_query_result(data, size, value, size_ret)
+                    write_query_result(DEVICE_VERSION.as_bytes(), size, value, size_ret)
+                }
+                ffi::QDMI_DEVICE_PROPERTY_LIBRARYVERSION => {
+                    write_query_result(QDMI_LIBRARY_VERSION, size, value, size_ret)
                 }
                 ffi::QDMI_DEVICE_PROPERTY_STATUS => {
-                    let status: c_int = if sess.client.is_some() {
+                    let status: c_int = if sess.active_backend.is_some() {
                         ffi::QDMI_DEVICE_STATUS_IDLE
                     } else {
                         ffi::QDMI_DEVICE_STATUS_OFFLINE
                     };
-                    let data = status.to_ne_bytes();
-                    write_query_result(&data, size, value, size_ret)
+                    write_query_result(&status.to_ne_bytes(), size, value, size_ret)
                 }
                 ffi::QDMI_DEVICE_PROPERTY_QUBITSNUM => {
-                    let n = sess
-                        .active_backend
-                        .as_ref()
-                        .map_or(0usize, |b| b.max_qubits as usize);
-                    let data = n.to_ne_bytes();
-                    write_query_result(&data, size, value, size_ret)
+                    write_query_result(&num_qubits.to_ne_bytes(), size, value, size_ret)
                 }
                 ffi::QDMI_DEVICE_PROPERTY_SITES => {
-                    let n = sess.active_backend.as_ref().map_or(0u32, |b| b.max_qubits);
-                    // Return array of opaque site handles (1-based IDs as pointers)
+                    // Opaque site handles: 1-based IDs as pointers.
                     let handles: Vec<*mut c_void> =
-                        (1..=n as usize).map(state::id_to_handle).collect();
-                    let data = slice::from_raw_parts(
-                        handles.as_ptr().cast::<u8>(),
-                        handles.len() * std::mem::size_of::<*mut c_void>(),
-                    );
-                    write_query_result(data, size, value, size_ret)
+                        (1..=num_qubits).map(state::id_to_handle).collect();
+                    write_query_result(as_bytes(&handles), size, value, size_ret)
                 }
                 ffi::QDMI_DEVICE_PROPERTY_OPERATIONS => {
                     let gates = sess
                         .active_backend
                         .as_ref()
                         .map_or(&[][..], |b| &b.supported_gates);
-                    // One handle per gate, starting at 0x1000 to avoid collision with sites
                     let handles: Vec<*mut c_void> = (0..gates.len())
-                        .map(|i| state::id_to_handle(0x1000 + i))
+                        .map(|i| state::id_to_handle(OPERATION_HANDLE_BASE + i))
                         .collect();
-                    let data = slice::from_raw_parts(
-                        handles.as_ptr().cast::<u8>(),
-                        handles.len() * std::mem::size_of::<*mut c_void>(),
-                    );
-                    write_query_result(data, size, value, size_ret)
+                    write_query_result(as_bytes(&handles), size, value, size_ret)
                 }
                 ffi::QDMI_DEVICE_PROPERTY_COUPLINGMAP => {
                     let topo_json = sess
                         .active_backend
                         .as_ref()
                         .map_or("", |b| &b.topology_json);
-                    // Parse topology JSON: {"kind":"...", "edges":[[0,1],[1,2],...]}
-                    // or bare edge list [[0,1],[1,2],...]
+                    // {"kind":"...", "edges":[[0,1],...]} or a bare edge list.
                     let edges: Vec<Vec<usize>> =
                         serde_json::from_str::<serde_json::Value>(topo_json)
                             .ok()
                             .and_then(|v| {
-                                // Try object with "edges" field first, then bare array
                                 let arr = v.get("edges").unwrap_or(&v);
                                 serde_json::from_value(arr.clone()).ok()
                             })
                             .unwrap_or_default();
                     let mut handles: Vec<*mut c_void> = Vec::new();
                     for edge in &edges {
-                        if edge.len() == 2 {
-                            handles.push(state::id_to_handle(edge[0] + 1)); // 1-based
-                            handles.push(state::id_to_handle(edge[1] + 1));
+                        // Only edges between reported sites (1-based handles).
+                        if let [a, b] = edge[..] {
+                            if a < num_qubits && b < num_qubits {
+                                handles.push(state::id_to_handle(a + 1));
+                                handles.push(state::id_to_handle(b + 1));
+                            }
                         }
                     }
-                    let data = slice::from_raw_parts(
-                        handles.as_ptr().cast::<u8>(),
-                        handles.len() * std::mem::size_of::<*mut c_void>(),
-                    );
-                    write_query_result(data, size, value, size_ret)
+                    if handles.is_empty() {
+                        // QDMI: no coupling map means all-to-all.
+                        return ffi::QDMI_ERROR_NOTSUPPORTED;
+                    }
+                    write_query_result(as_bytes(&handles), size, value, size_ret)
                 }
                 ffi::QDMI_DEVICE_PROPERTY_SUPPORTEDPROGRAMFORMATS => {
                     let formats: [c_int; 1] = [ffi::QDMI_PROGRAM_FORMAT_QASM3];
-                    let data = slice::from_raw_parts(
-                        formats.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(&formats),
-                    );
-                    write_query_result(data, size, value, size_ret)
+                    write_query_result(as_bytes(&formats), size, value, size_ret)
                 }
                 _ => ffi::QDMI_ERROR_NOTSUPPORTED,
             }
@@ -391,25 +432,40 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_query_site_property(
     size_ret: *mut usize,
 ) -> c_int {
     qdmi_guard!({
-        let Some(_gs) = state::get() else {
+        let Some(gs) = state::get() else {
             return ffi::QDMI_ERROR_BADSTATE;
         };
-        let site_idx = (site as usize).wrapping_sub(1); // 1-based → 0-based
-
-        match prop {
-            ffi::QDMI_SITE_PROPERTY_INDEX => {
-                let data = site_idx.to_ne_bytes();
-                write_query_result(&data, size, value, size_ret)
-            }
-            ffi::QDMI_SITE_PROPERTY_NAME => {
-                let name = format!("q{site_idx}\0");
-                write_query_result(name.as_bytes(), size, value, size_ret)
-            }
-            _ => {
-                let _ = session;
-                ffi::QDMI_ERROR_NOTSUPPORTED
-            }
+        if site.is_null() || ffi::is_invalid_enum_value(prop, ffi::QDMI_SITE_PROPERTY_MAX) {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
         }
+
+        gs.runtime.block_on(async {
+            let sessions = gs.sessions.read().await;
+            let sess = match initialized_session(&sessions, session) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let num_qubits = sess
+                .active_backend
+                .as_ref()
+                .map_or(0usize, |b| b.max_qubits as usize);
+            // 1-based handle → 0-based index; anything else is not our site.
+            let site_idx = (site as usize) - 1;
+            if site_idx >= num_qubits {
+                return ffi::QDMI_ERROR_INVALIDARGUMENT;
+            }
+
+            match prop {
+                ffi::QDMI_SITE_PROPERTY_INDEX => {
+                    write_query_result(&site_idx.to_ne_bytes(), size, value, size_ret)
+                }
+                ffi::QDMI_SITE_PROPERTY_NAME => {
+                    let name = format!("q{site_idx}\0");
+                    write_query_result(name.as_bytes(), size, value, size_ret)
+                }
+                _ => ffi::QDMI_ERROR_NOTSUPPORTED,
+            }
+        })
     })
 }
 
@@ -430,48 +486,39 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_query_operation_property(
         let Some(gs) = state::get() else {
             return ffi::QDMI_ERROR_BADSTATE;
         };
-        let Some(sess_id) = state::handle_to_id(session) else {
+        if operation.is_null() || ffi::is_invalid_enum_value(prop, ffi::QDMI_OPERATION_PROPERTY_MAX)
+        {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
-        };
-        let op_idx = (operation as usize).wrapping_sub(0x1000);
+        }
 
         gs.runtime.block_on(async {
             let sessions = gs.sessions.read().await;
-            let Some(sess) = sessions.get(&sess_id) else {
-                return ffi::QDMI_ERROR_INVALIDARGUMENT;
+            let sess = match initialized_session(&sessions, session) {
+                Ok(s) => s,
+                Err(code) => return code,
             };
             let gates = sess
                 .active_backend
                 .as_ref()
                 .map_or(&[][..], |b| &b.supported_gates);
-            let Some(gate_name) = gates.get(op_idx) else {
-                return ffi::QDMI_ERROR_OUTOFRANGE;
+            let Some(gate_name) = (operation as usize)
+                .checked_sub(OPERATION_HANDLE_BASE)
+                .and_then(|i| gates.get(i))
+            else {
+                return ffi::QDMI_ERROR_INVALIDARGUMENT; // not one of our handles
             };
+            let arity = gate_arity(gate_name);
 
-            match prop {
-                ffi::QDMI_OPERATION_PROPERTY_NAME => {
-                    let mut name = gate_name.clone();
-                    name.push('\0');
+            match (prop, arity) {
+                (ffi::QDMI_OPERATION_PROPERTY_NAME, _) => {
+                    let name = format!("{gate_name}\0");
                     write_query_result(name.as_bytes(), size, value, size_ret)
                 }
-                ffi::QDMI_OPERATION_PROPERTY_QUBITSNUM => {
-                    let n: usize = match gate_name.as_str() {
-                        "cx" | "cz" | "ecr" | "rxx" | "rzz" | "iswap" | "xx" | "swap" => 2,
-                        "ccx" | "cswap" => 3,
-                        _ => 1,
-                    };
-                    let data = n.to_ne_bytes();
-                    write_query_result(&data, size, value, size_ret)
+                (ffi::QDMI_OPERATION_PROPERTY_QUBITSNUM, Some((qubits, _))) => {
+                    write_query_result(&qubits.to_ne_bytes(), size, value, size_ret)
                 }
-                ffi::QDMI_OPERATION_PROPERTY_PARAMETERSNUM => {
-                    let n: usize = match gate_name.as_str() {
-                        "rz" | "rx" | "ry" | "p" | "u1" => 1,
-                        "u2" | "rxx" | "rzz" => 2,
-                        "u3" | "u" => 3,
-                        _ => 0,
-                    };
-                    let data = n.to_ne_bytes();
-                    write_query_result(&data, size, value, size_ret)
+                (ffi::QDMI_OPERATION_PROPERTY_PARAMETERSNUM, Some((_, params))) => {
+                    write_query_result(&params.to_ne_bytes(), size, value, size_ret)
                 }
                 _ => ffi::QDMI_ERROR_NOTSUPPORTED,
             }
@@ -489,24 +536,30 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_session_create_device_job(
     job_out: *mut *mut c_void,
 ) -> c_int {
     qdmi_guard!({
+        if job_out.is_null() {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
         let Some(gs) = state::get() else {
             return ffi::QDMI_ERROR_BADSTATE;
         };
         let Some(sess_id) = state::handle_to_id(session) else {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         };
-        let Some(job_id) = gs.alloc_job_id() else {
-            return ffi::QDMI_ERROR_OUTOFMEM;
-        };
 
         gs.runtime.block_on(async {
+            if let Err(code) = initialized_session(&*gs.sessions.read().await, session) {
+                return code;
+            }
+            let Some(job_id) = gs.alloc_job_id() else {
+                return ffi::QDMI_ERROR_OUTOFMEM;
+            };
             gs.jobs
                 .write()
                 .await
                 .insert(job_id, job::ArvakJob::new(sess_id));
-        });
-        *job_out = state::id_to_handle(job_id);
-        ffi::QDMI_SUCCESS
+            *job_out = state::id_to_handle(job_id);
+            ffi::QDMI_SUCCESS
+        })
     })
 }
 
@@ -524,12 +577,29 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_job_set_parameter(
         let Some(jid) = state::handle_to_id(job_handle) else {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         };
+        if ffi::is_invalid_enum_value(param, ffi::QDMI_DEVICE_JOB_PARAMETER_MAX) {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
+        if !value.is_null() && size == 0 {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
 
         gs.runtime.block_on(async {
             let mut jobs = gs.jobs.write().await;
             let Some(job) = jobs.get_mut(&jid) else {
                 return ffi::QDMI_ERROR_INVALIDARGUMENT;
             };
+
+            // `value == NULL`: support check only (QDMI spec).
+            if value.is_null() {
+                return match param {
+                    ffi::QDMI_DEVICE_JOB_PARAMETER_SHOTSNUM => ffi::QDMI_SUCCESS,
+                    #[cfg(feature = "qdmi-v1-3")]
+                    ffi::QDMI_DEVICE_JOB_PARAMETER_PROGRAMFORMAT
+                    | ffi::QDMI_DEVICE_JOB_PARAMETER_PROGRAM => ffi::QDMI_SUCCESS,
+                    _ => ffi::QDMI_ERROR_NOTSUPPORTED,
+                };
+            }
 
             if job.retrieved || job.grpc_job_id.is_some() {
                 return ffi::QDMI_ERROR_BADSTATE;
@@ -569,7 +639,8 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_job_set_parameter(
                     }
                     _ => ffi::QDMI_ERROR_INVALIDARGUMENT,
                 },
-                _ => ffi::QDMI_ERROR_INVALIDARGUMENT,
+                // Valid (custom) parameters this device does not implement.
+                _ => ffi::QDMI_ERROR_NOTSUPPORTED,
             }
         })
     })
@@ -720,6 +791,9 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_job_check(
     status_out: *mut c_int,
 ) -> c_int {
     qdmi_guard!({
+        if status_out.is_null() {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
         let Some(gs) = state::get() else {
             return ffi::QDMI_ERROR_BADSTATE;
         };
@@ -731,23 +805,32 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_job_check(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ARVAK_QDMI_device_job_wait(
     job_handle: *mut c_void,
-    timeout_ms: usize,
+    timeout: usize,
 ) -> c_int {
     qdmi_guard!({
         let Some(gs) = state::get() else {
             return ffi::QDMI_ERROR_BADSTATE;
         };
+        let Some(jid) = state::handle_to_id(job_handle) else {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        };
 
         gs.runtime.block_on(async {
-            let deadline = if timeout_ms == 0 {
+            // A job that was never submitted can never finish: report it
+            // instead of blocking forever (same as MQT's reference device).
+            match gs.jobs.read().await.get(&jid) {
+                None => return ffi::QDMI_ERROR_INVALIDARGUMENT,
+                Some(job) if job.grpc_job_id.is_none() => return ffi::QDMI_ERROR_BADSTATE,
+                Some(_) => {}
+            }
+            // `timeout` is in seconds (QDMI spec); 0 waits indefinitely.
+            // `checked_add` guards against huge values overflowing Instant.
+            let deadline = if timeout == 0 {
                 None
             } else {
-                Some(
-                    tokio::time::Instant::now()
-                        + std::time::Duration::from_millis(
-                            u64::try_from(timeout_ms).unwrap_or(u64::MAX),
-                        ),
-                )
+                tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(
+                    u64::try_from(timeout).unwrap_or(u64::MAX),
+                ))
             };
 
             loop {
@@ -874,6 +957,17 @@ unsafe fn get_results_impl(
         let Some(jid) = state::handle_to_id(job_handle) else {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         };
+        if ffi::is_invalid_enum_value(result_type, ffi::QDMI_JOB_RESULT_MAX) {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
+        if !matches!(
+            result_type,
+            ffi::QDMI_JOB_RESULT_HISTKEYS | ffi::QDMI_JOB_RESULT_HISTVALUES
+        ) {
+            // Only aggregated counts come back over gRPC: no per-shot list
+            // (SHOTS), no statevector / probabilities.
+            return ffi::QDMI_ERROR_NOTSUPPORTED;
+        }
 
         gs.runtime.block_on(async {
             // Fetch results if not cached
@@ -891,6 +985,16 @@ unsafe fn get_results_impl(
                     };
                     let sess_id = job.session_id;
                     drop(jobs);
+
+                    // QDMI: BADSTATE unless the program has succeeded.
+                    let mut status: c_int = 0;
+                    let ret = check_job_status_async(gs, job_handle, &raw mut status).await;
+                    if ret != ffi::QDMI_SUCCESS {
+                        return ret;
+                    }
+                    if status != ffi::QDMI_JOB_STATUS_DONE {
+                        return ffi::QDMI_ERROR_BADSTATE;
+                    }
 
                     let mut sessions = gs.sessions.write().await;
                     let Some(sess) = sessions.get_mut(&sess_id) else {
@@ -927,28 +1031,23 @@ unsafe fn get_results_impl(
 
             match result_type {
                 ffi::QDMI_JOB_RESULT_HISTKEYS => {
-                    // Null-separated bitstrings, double-null terminated
-                    let mut data = Vec::new();
-                    for (bs, _) in results {
-                        data.extend_from_slice(bs.as_bytes());
-                        data.push(0);
-                    }
-                    data.push(0); // double-null terminator
+                    // QDMI: one comma-separated, NUL-terminated string.
+                    let mut data = results
+                        .iter()
+                        .map(|(bs, _)| bs.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                        .into_bytes();
+                    data.push(0);
                     write_query_result(&data, size, value, size_ret)
                 }
                 ffi::QDMI_JOB_RESULT_HISTVALUES => {
-                    // Array of u64 counts, same order as HISTKEYS
-                    let vals: Vec<u64> = results.iter().map(|(_, c)| *c).collect();
-                    let data = slice::from_raw_parts(
-                        vals.as_ptr().cast::<u8>(),
-                        vals.len() * std::mem::size_of::<u64>(),
-                    );
-                    write_query_result(data, size, value, size_ret)
-                }
-                ffi::QDMI_JOB_RESULT_SHOTS => {
-                    let total: u64 = results.iter().map(|(_, c)| *c).sum();
-                    let data = total.to_ne_bytes();
-                    write_query_result(&data, size, value, size_ret)
+                    // `size_t` counts, same order as HISTKEYS.
+                    let vals: Vec<usize> = results
+                        .iter()
+                        .map(|(_, c)| usize::try_from(*c).unwrap_or(usize::MAX))
+                        .collect();
+                    write_query_result(as_bytes(&vals), size, value, size_ret)
                 }
                 _ => ffi::QDMI_ERROR_NOTSUPPORTED,
             }
@@ -971,6 +1070,10 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_job_query_property(
         let Some(jid) = state::handle_to_id(job_handle) else {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         };
+
+        if ffi::is_invalid_enum_value(prop, ffi::QDMI_DEVICE_JOB_PROPERTY_MAX) {
+            return ffi::QDMI_ERROR_INVALIDARGUMENT;
+        }
 
         gs.runtime.block_on(async {
             let jobs = gs.jobs.read().await;
@@ -1011,21 +1114,18 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_job_query_property(
     })
 }
 
+/// `void PREFIX_QDMI_device_job_free(job)`. Unknown or null handles are
+/// ignored.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ARVAK_QDMI_device_job_free(job_handle: *mut c_void) -> c_int {
-    qdmi_guard!({
-        let Some(gs) = state::get() else {
-            return ffi::QDMI_ERROR_BADSTATE;
+pub unsafe extern "C" fn ARVAK_QDMI_device_job_free(job_handle: *mut c_void) {
+    qdmi_guard_void!({
+        let (Some(gs), Some(jid)) = (state::get(), state::handle_to_id(job_handle)) else {
+            return;
         };
-        let Some(jid) = state::handle_to_id(job_handle) else {
-            return ffi::QDMI_ERROR_INVALIDARGUMENT;
-        };
-
         gs.runtime.block_on(async {
             gs.jobs.write().await.remove(&jid);
         });
-        ffi::QDMI_SUCCESS
-    })
+    });
 }
 
 // ===========================================================================
@@ -1051,7 +1151,7 @@ pub unsafe extern "C" fn ARVAK_QDMI_device_job_set_programs(
         let Some(jid) = state::handle_to_id(job_handle) else {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         };
-        if count == 0 || !(0..ffi::QDMI_PROGRAM_FORMAT_BATCHJOB + 1).contains(&format) {
+        if count == 0 || ffi::is_invalid_enum_value(format, ffi::QDMI_PROGRAM_FORMAT_MAX) {
             return ffi::QDMI_ERROR_INVALIDARGUMENT;
         }
         if format != ffi::QDMI_PROGRAM_FORMAT_QASM3 || count != 1 {

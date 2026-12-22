@@ -635,6 +635,28 @@ pytestmark = pytest.mark.skipif(
 )
 ```
 
+### 6. Map Classical Feed-Forward to Arvak If/Else Blocks
+
+Since 3.0, Arvak circuits can contain `if (cond) { ... } else { ... }` blocks
+(`qc.if_else`, `qc.if_test`, `qc.if_else_blocks()`; OpenQASM 3 `if`/`else`).
+If your framework has classically controlled operations, convert them in
+both directions instead of rejecting or dropping them:
+
+- Express conditions on clbits: a bit (`(clbit, 0|1)`) or an integer over a
+  list of clbits (`([clbits], value)`, least significant bit first) compared
+  with `==`; a `!=` condition swaps the bodies. Anything outside that subset
+  (loops, `&&`/`||`, classical arithmetic) must raise an error naming the
+  construct, never run unconditionally.
+- Run blocks only on backends that advertise dynamic circuits (the HAL
+  feature `"dynamic_circuits"`, today `sim` and IBM); other backends reject
+  them at `validate()`/`submit()`.
+- Test against your framework's own simulator with dynamic circuits: exact
+  outcomes for deterministic feed-forward (teleportation, active reset),
+  a statistical bound otherwise, uncompiled and after `arvak.compile`.
+  `tests/integrations/test_qiskit_feedforward.py`,
+  `test_cirq_feedforward.py`, `test_pennylane_feedforward.py` and
+  `test_qrisp_feedforward.py` are the reference suites.
+
 ## FAQ
 
 ### Q: What if my framework doesn't support OpenQASM 3.0?

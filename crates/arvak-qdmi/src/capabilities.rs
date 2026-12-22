@@ -44,8 +44,15 @@ pub struct DeviceCapabilities {
     /// Total number of qubits.
     pub num_qubits: usize,
 
-    /// Duration scale factor for converting raw uint64 values to physical durations.
+    /// `QDMI_DEVICE_PROPERTY_DURATIONSCALEFACTOR`: raw `uint64_t` durations
+    /// times this factor give a value in [`Self::duration_unit`] (default 1.0).
     pub duration_scale_factor: f64,
+
+    /// `QDMI_DEVICE_PROPERTY_DURATIONUNIT` (e.g. `"ns"`), if reported. Durations
+    /// in [`SiteProperties`] / [`OperationProperties`] are already converted to
+    /// [`Duration`] using this unit; when the device reports no unit, scaled
+    /// values are taken to be seconds.
+    pub duration_unit: Option<String>,
 
     /// Ordered list of site (qubit) identifiers.
     pub sites: Vec<SiteId>,
@@ -222,10 +229,24 @@ impl DeviceCapabilities {
             .query_device_usize(ffi::QDMI_DEVICE_PROPERTY_QUBITSNUM)
             .unwrap_or(0);
 
-        // Duration scale factor (default 1.0 = raw values are already in seconds)
+        // Duration scale factor (spec default 1.0) and unit. Physical duration
+        // = raw * scale factor, expressed in DURATIONUNIT.
         let duration_scale_factor = session
             .query_device_f64(ffi::QDMI_DEVICE_PROPERTY_DURATIONSCALEFACTOR)
             .unwrap_or(1.0);
+        let duration_unit = session
+            .query_device_string(ffi::QDMI_DEVICE_PROPERTY_DURATIONUNIT)
+            .ok()
+            .filter(|u| !u.is_empty());
+        let seconds_per_unit = match duration_unit.as_deref() {
+            None => 1.0,
+            Some(unit) => unit_to_seconds(unit).unwrap_or_else(|| {
+                tracing::warn!("unknown QDMI duration unit '{unit}'; assuming seconds");
+                1.0
+            }),
+        };
+        // Raw value → seconds.
+        let raw_to_seconds = duration_scale_factor * seconds_per_unit;
 
         // -- Sites -----------------------------------------------------------
 
@@ -243,7 +264,7 @@ impl DeviceCapabilities {
 
         let mut site_properties = HashMap::new();
         for &site in &sites {
-            let props = query_site_properties(session, site, duration_scale_factor)?;
+            let props = query_site_properties(session, site, raw_to_seconds)?;
             site_properties.insert(site, props);
         }
 
@@ -251,7 +272,7 @@ impl DeviceCapabilities {
 
         let mut operation_properties = HashMap::new();
         for &op in &operations {
-            let props = query_operation_props(session, op, duration_scale_factor)?;
+            let props = query_operation_props(session, op, raw_to_seconds)?;
             operation_properties.insert(op, props);
         }
 
@@ -265,6 +286,7 @@ impl DeviceCapabilities {
             status,
             num_qubits,
             duration_scale_factor,
+            duration_unit,
             sites,
             coupling_map,
             operations,
@@ -273,6 +295,68 @@ impl DeviceCapabilities {
             supported_formats,
         })
     }
+}
+
+impl DeviceCapabilities {
+    /// Map each site handle to its program index (`QDMI_SITE_PROPERTY_INDEX`,
+    /// required by the spec). Sites without a reported index fall back to
+    /// their position in [`Self::sites`].
+    pub fn site_indices(&self) -> HashMap<SiteId, usize> {
+        self.sites
+            .iter()
+            .enumerate()
+            .map(|(pos, site)| {
+                let idx = self
+                    .site_properties
+                    .get(site)
+                    .and_then(|p| p.index)
+                    .unwrap_or(pos);
+                (*site, idx)
+            })
+            .collect()
+    }
+
+    /// The coupling map as `(control, target)` program indices, ready for a
+    /// compiler coupling map. Edges with a site that is not in
+    /// [`Self::sites`] are skipped. Empty when the device reports no coupling
+    /// map (QDMI: all-to-all connectivity).
+    pub fn coupling_edges(&self) -> Vec<(usize, usize)> {
+        let index = self.site_indices();
+        self.coupling_map
+            .edges()
+            .iter()
+            .filter_map(|(a, b)| Some((*index.get(a)?, *index.get(b)?)))
+            .collect()
+    }
+
+    /// Names of all operations that reported a name, in device order.
+    pub fn operation_names(&self) -> Vec<String> {
+        self.operations
+            .iter()
+            .filter_map(|op| self.operation_properties.get(op)?.name.clone())
+            .collect()
+    }
+}
+
+/// Seconds per QDMI duration unit. QDMI requires a "known SI unit"; the
+/// common spellings are accepted.
+fn unit_to_seconds(unit: &str) -> Option<f64> {
+    Some(match unit.trim() {
+        "s" => 1.0,
+        "ms" => 1e-3,
+        "us" | "\u{b5}s" | "\u{3bc}s" => 1e-6,
+        "ns" => 1e-9,
+        "ps" => 1e-12,
+        "fs" => 1e-15,
+        _ => return None,
+    })
+}
+
+/// `Duration::from_secs_f64` panics on negative, NaN or overflowing input; a
+/// misbehaving device must not be able to crash the caller, so such values
+/// are dropped (`None`).
+fn seconds_to_duration(secs: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +472,7 @@ fn query_operations(session: &DeviceSession<'_>) -> Result<Vec<OperationId>> {
 fn query_site_properties(
     session: &DeviceSession<'_>,
     site: SiteId,
-    duration_scale_factor: f64,
+    raw_to_seconds: f64,
 ) -> Result<SiteProperties> {
     let site_ptr = site.0 as ffi::QdmiSite;
 
@@ -400,14 +484,14 @@ fn query_site_properties(
         _ => None,
     };
 
-    // T1 and T2: raw uint64_t values, scaled by duration_scale_factor to get seconds
+    // T1 and T2: raw uint64_t values; scale factor and unit give seconds
     let t1 = session
         .query_site_u64_optional(site_ptr, ffi::QDMI_SITE_PROPERTY_T1)?
-        .map(|raw| Duration::from_secs_f64(raw as f64 * duration_scale_factor));
+        .and_then(|raw| seconds_to_duration(raw as f64 * raw_to_seconds));
 
     let t2 = session
         .query_site_u64_optional(site_ptr, ffi::QDMI_SITE_PROPERTY_T2)?
-        .map(|raw| Duration::from_secs_f64(raw as f64 * duration_scale_factor));
+        .and_then(|raw| seconds_to_duration(raw as f64 * raw_to_seconds));
 
     // Site name
     let name = match session.raw_query_site_property(site_ptr, ffi::QDMI_SITE_PROPERTY_NAME) {
@@ -431,7 +515,7 @@ fn query_site_properties(
 fn query_operation_props(
     session: &DeviceSession<'_>,
     op: OperationId,
-    duration_scale_factor: f64,
+    raw_to_seconds: f64,
 ) -> Result<OperationProperties> {
     let op_ptr = op.0 as ffi::QdmiOperation;
 
@@ -461,7 +545,7 @@ fn query_operation_props(
         ) {
             Ok(buf) if buf.len() >= std::mem::size_of::<u64>() => {
                 let raw = u64::from_ne_bytes(buf[..8].try_into().unwrap());
-                Some(Duration::from_secs_f64(raw as f64 * duration_scale_factor))
+                seconds_to_duration(raw as f64 * raw_to_seconds)
             }
             _ => None,
         }

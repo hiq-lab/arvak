@@ -1,6 +1,6 @@
 # Arvak: a Rust HAL for quantum hardware
 
-[![Version](https://img.shields.io/badge/version-2.0.0-blue.svg)](https://github.com/hiq-lab/arvak/releases/tag/v2.0.0)
+[![Version](https://img.shields.io/badge/version-3.0.0-blue.svg)](https://github.com/hiq-lab/arvak/releases/tag/v3.0.0)
 [![PyPI](https://img.shields.io/pypi/v/arvak.svg)](https://pypi.org/project/arvak/)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
@@ -1248,6 +1248,7 @@ Arvak interoperates with [QDMI 1.4](https://github.com/Munich-Quantum-Software-S
 |---|---|---|
 | **Consumer**: `dlopen()` an external QDMI device `.so` and drive its session/properties/jobs API from Rust | `arvak-qdmi` | ✅ Complete. Detects QDMI 1.4 vs. 1.2/1.3 per device (by the `set_programs` export) and drives either ABI. Nightly CI builds MQT Core's DDSIM device for QDMI 1.4 (v3.12.0) and 1.3 (v3.7.0) and runs `tests/ddsim_integration.rs` against both. |
 | **Provider**: expose Arvak's gRPC server *as* a QDMI device so MQSS-shaped clients can call into our stack | `arvak-qdmi-device` | ✅ Complete (Rust `Backend` impl + FFI shim). Exports the QDMI 1.4 interface by default; `--features qdmi-v1-3` builds the legacy 1.2/1.3 ABI (releases ship `libqdmi_arvak` and `libqdmi_arvak_qdmi13`). Integration test gated on `ARVAK_QDMI_TEST_URL` pointing at a live `arvak-grpc-server`. |
+| **Client**: drive a QDMI *driver* (e.g. MQT Core's `mqt-core-qdmi-driver`) through the QDMI client interface | `arvak-adapter-qdmi` (`system-qdmi` feature) | ✅ Since 3.0 speaks the QDMI 1.4 client ABI by default (`qdmi-client-v1-3` for 1.3 drivers); links `$QDMI_LIB_NAME` from `$QDMI_LIB_DIR`. Verified against MQT Core's real drivers v3.12.0 (1.4) and v3.7.0 (1.3) with DDSIM. |
 | **HAL Backend wrapper**: surface QDMI devices through the unified Python registry as `arvak.backend_for("qdmi:…")` so a Python user gets a regular `Backend` over any QDMI-compliant device | (not in tree) | ⏳ Deferred — Phase 12 driver-discovery sprint. |
 
 So today, from Rust:
@@ -1264,6 +1265,32 @@ println!("{}", device.abi()); // "QDMI 1.4" or "QDMI 1.2/1.3"
 ```
 
 From Python (`arvak.backend_for("qdmi:…")`) the QDMI surface is still pending; the open follow-up is wrapping the `arvak-qdmi` consumer layer as a HAL `Backend` and wiring it into `make_backend()` in `arvak-python`.
+
+Arvak 3.0 made all three layers conform to the QDMI 1.3/1.4 headers: exactly-once device
+initialize/finalize across shared handles, `DURATIONUNIT`-aware durations and T1/T2,
+job-wait timeouts in seconds, comma-separated `HISTKEYS`, spec error codes and session
+state machine in the exported device. See the [3.0.0 migration guide](docs/migration/3.0.0.md#qdmi)
+for the ABI-visible changes.
+
+## QECX: QEC codes (Haiqu interoperability)
+
+Arvak 3.0 reads and writes [QECX](https://pypi.org/project/python-qecx/), Haiqu's open
+Apache-2.0 QEC Exchange format. `arvak.integrations.qecx` loads a code, builds its
+operation circuits and memory experiments, embeds them SWAP-free on a coupling map
+(IQM Garnet fits the d=3 surface code in exactly 4 placements), and exports to Stim
+with detectors for PyMatching decoding:
+
+```python
+import qecx
+from arvak.integrations import qecx as aq
+
+code = aq.load(qecx.examples.path("rotated_surface_d3.qecx"))
+mem = aq.syndrome_circuit(code, rounds=3)
+```
+
+Install with `pip install "arvak[qecx]"` (python-qecx needs Python >= 3.12). Full guide:
+[docs/qecx.md](docs/qecx.md). This is file-format interoperability; there is no runtime
+connection to Haiqu's platform.
 
 ## NVIDIA CUDA-Q Integration
 

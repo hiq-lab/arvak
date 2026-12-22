@@ -119,7 +119,6 @@ pub fn inverse_instruction(instruction: &Instruction) -> UncomputeResult<Instruc
                 kind: InstructionKind::Gate(arvak_ir::gate::Gate {
                     kind: inverse_gate_kind,
                     label: gate.label.clone(),
-                    condition: gate.condition.clone(),
                 }),
                 qubits: instruction.qubits.clone(),
                 clbits: instruction.clbits.clone(),
@@ -155,6 +154,11 @@ pub fn inverse_instruction(instruction: &Instruction) -> UncomputeResult<Instruc
         InstructionKind::NoiseChannel { .. } => {
             Err(UncomputeError::NonUnitaryOperation("noise_channel".into()))
         }
+
+        // The inverse of a measurement-conditioned block is undefined.
+        InstructionKind::IfElse(_) => Err(UncomputeError::NonUnitaryOperation(
+            "cannot invert a circuit with measurement-conditioned blocks (if_else)".into(),
+        )),
     }
 }
 

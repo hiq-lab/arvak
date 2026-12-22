@@ -1,6 +1,8 @@
 """Type stubs for Arvak Python bindings."""
 
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
+
+__version__: str
 
 class QubitId:
     """Unique identifier for a qubit within a circuit."""
@@ -29,6 +31,64 @@ class ClbitId:
 QubitArg = Union[QubitId, int]
 ClbitArg = Union[ClbitId, int]
 
+class Condition:
+    """A classical condition, read once when control reaches the block."""
+
+    @staticmethod
+    def bit(clbit: ClbitArg, value: Union[bool, int] = True) -> Condition: ...
+    @staticmethod
+    def register(clbits: List[ClbitArg], value: int) -> Condition:
+        """``int(clbits) == value`` with ``clbits[0]`` the least significant bit."""
+        ...
+    @property
+    def kind(self) -> str: ...
+    @property
+    def clbits(self) -> List[int]: ...
+    @property
+    def value(self) -> int: ...
+
+ConditionArg = Union[
+    Condition,
+    Tuple[ClbitArg, Union[bool, int]],
+    Tuple[List[ClbitArg], int],
+    Tuple[str, int],
+]
+
+class IfElseOp:
+    """Read-only view of an if/else block."""
+
+    @property
+    def condition(self) -> Condition: ...
+    @property
+    def true_body(self) -> Circuit: ...
+    @property
+    def false_body(self) -> Circuit: ...
+    @property
+    def qubits(self) -> List[QubitId]: ...
+    @property
+    def clbits(self) -> List[ClbitId]: ...
+
+class ElseContext:
+    """The ``else_`` of an ``if_test`` block (``with qc.if_test(c) as else_:``).
+
+    Enter it once, directly after its ``if_test`` block and in the same body
+    (at top level or inside another block's body); otherwise ``__enter__``
+    raises ``RuntimeError``.
+    """
+
+    def __enter__(self) -> None: ...
+    def __exit__(self, exc_type, exc_value, traceback) -> bool: ...
+
+class IfTest:
+    """Context manager returned by :meth:`Circuit.if_test`.
+
+    While open, the circuit's gate methods write into the block's body.
+    An exception inside the body leaves the circuit unchanged.
+    """
+
+    def __enter__(self) -> ElseContext: ...
+    def __exit__(self, exc_type, exc_value, traceback) -> bool: ...
+
 class Circuit:
     """A quantum circuit."""
 
@@ -41,7 +101,9 @@ class Circuit:
     def __init__(
         self, name: str, num_qubits: int = 0, num_clbits: int = 0
     ) -> None: ...
-    def depth(self) -> int: ...
+    def depth(self) -> int:
+        """Circuit depth; an if/else block counts as one layer."""
+        ...
     def add_qubit(self) -> QubitId: ...
     def add_clbit(self) -> ClbitId: ...
     def add_qreg(self, name: str, size: int) -> List[QubitId]: ...
@@ -93,6 +155,44 @@ class Circuit:
     def reset(self, qubit: QubitArg) -> Circuit: ...
     def barrier_all(self) -> Circuit: ...
     def delay(self, qubit: QubitArg, duration: int) -> Circuit: ...
+    def size(self) -> int:
+        """Number of top-level operations; an if/else block counts as one."""
+        ...
+
+    # Classical feed-forward (dynamic circuits)
+    def if_else(
+        self,
+        condition: ConditionArg,
+        true_body: Circuit,
+        false_body: Optional[Circuit] = None,
+    ) -> Circuit:
+        """Append ``if (condition) { true_body } else { false_body }``.
+
+        Bodies must have the same number of qubits and clbits as the circuit.
+        """
+        ...
+    def if_test(self, condition: ConditionArg) -> IfTest:
+        """Qiskit-style context manager; blocks and else branches nest::
+
+            with qc.if_test((0, 1)) as else_:
+                qc.x(1)
+                with qc.if_test((1, 0)) as inner_else:
+                    qc.h(1)
+                with inner_else:
+                    qc.z(1)
+            with else_:
+                qc.z(1)
+
+        Changing the circuit's width (``add_qubit``, ``add_creg``,
+        ``measure_all`` ...) inside an open block raises ``RuntimeError``.
+        """
+        ...
+    def has_control_flow(self) -> bool:
+        """Whether the circuit contains an if/else block."""
+        ...
+    def if_else_blocks(self) -> List[IfElseOp]:
+        """Read-only views of the top-level if/else blocks, in program order."""
+        ...
 
     # Pre-built circuits
     @staticmethod
@@ -146,6 +246,12 @@ class BasisGates:
     @staticmethod
     def ibm() -> BasisGates: ...
     @staticmethod
+    def heron() -> BasisGates: ...
+    @staticmethod
+    def eagle() -> BasisGates: ...
+    @staticmethod
+    def neutral_atom() -> BasisGates: ...
+    @staticmethod
     def universal() -> BasisGates: ...
     def __repr__(self) -> str: ...
 
@@ -170,4 +276,22 @@ def from_qasm(qasm: str) -> Circuit:
 
 def to_qasm(circuit: Circuit) -> str:
     """Emit a Circuit as an OpenQASM 3 string."""
+    ...
+
+def compile(
+    circuit: Circuit,
+    coupling_map: Optional[CouplingMap] = None,
+    basis_gates: Optional[BasisGates] = None,
+    optimization_level: int = 1,
+) -> Circuit:
+    """Compile a circuit for target hardware (layout, routing, translation, optimization)."""
+    ...
+
+def compile_with_layout(
+    circuit: Circuit,
+    coupling_map: Optional[CouplingMap] = None,
+    basis_gates: Optional[BasisGates] = None,
+    optimization_level: int = 1,
+) -> tuple[Circuit, Optional[Layout], Optional[Layout]]:
+    """Compile and return ``(circuit, initial_layout, final_layout)``."""
     ...

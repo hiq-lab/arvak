@@ -209,6 +209,10 @@ impl Backend for DdsimBackend {
     }
 
     async fn validate(&self, circuit: &Circuit, shots: u32) -> HalResult<ValidationResult> {
+        // Feed-forward (if/else) only on backends advertising dynamic circuits.
+        if let Some(invalid) = arvak_hal::check_dynamic_circuits(circuit, self.capabilities()) {
+            return Ok(invalid);
+        }
         let mut reasons = Vec::new();
 
         if circuit.num_qubits() > self.max_qubits as usize {
@@ -446,6 +450,29 @@ mod tests {
         let circuit = Circuit::with_size("test", 10, 0);
         let result = backend.validate(&circuit, 100).await.unwrap();
         assert!(matches!(result, ValidationResult::Invalid { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_validate_rejects_feed_forward() {
+        let backend = DdsimBackend::new();
+        let mut circuit = Circuit::with_size("ff", 1, 1);
+        circuit
+            .measure(arvak_ir::QubitId(0), arvak_ir::ClbitId(0))
+            .unwrap();
+        circuit
+            .if_then(arvak_ir::Condition::bit(arvak_ir::ClbitId(0), true), |b| {
+                b.x(arvak_ir::QubitId(0))?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!backend.capabilities().supports_dynamic_circuits());
+        match backend.validate(&circuit, 10).await.unwrap() {
+            ValidationResult::Invalid { reasons } => assert!(
+                reasons.iter().any(|r| r.contains("dynamic circuits")),
+                "{reasons:?}"
+            ),
+            other => panic!("feed-forward must be rejected, got {other:?}"),
+        }
     }
 
     #[tokio::test]

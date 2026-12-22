@@ -45,6 +45,7 @@ pub mod export;
 pub mod input;
 pub mod metrics;
 pub mod observer;
+mod ops;
 pub mod orchestration;
 pub mod report;
 pub mod reproducibility;

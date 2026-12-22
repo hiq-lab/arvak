@@ -253,6 +253,10 @@ impl Backend for BraketBackend {
     }
 
     async fn validate(&self, circuit: &Circuit, shots: u32) -> HalResult<ValidationResult> {
+        // Feed-forward (if/else) only on backends advertising dynamic circuits.
+        if let Some(invalid) = arvak_hal::check_dynamic_circuits(circuit, self.capabilities()) {
+            return Ok(invalid);
+        }
         let caps = self.capabilities();
         let mut reasons = Vec::new();
 
@@ -530,6 +534,38 @@ mod tests {
         };
         let counts = BraketBackend::parse_result(&result, 2, 1);
         assert_eq!(counts.get("01"), 1);
+    }
+
+    #[tokio::test]
+    async fn test_validate_rejects_feed_forward() {
+        let client = BraketClient::new("us-east-1", "test-bucket", "test-prefix")
+            .await
+            .unwrap();
+        let backend = BraketBackend {
+            client: Arc::new(client),
+            device_arn: "arn:aws:braket:::device/quantum-simulator/amazon/sv1".to_string(),
+            capabilities: Capabilities::braket_simulator("SV1", 34),
+            jobs: Arc::new(Mutex::new(FxHashMap::default())),
+            device_info: Arc::new(RwLock::new(None)),
+        };
+        let mut circuit = Circuit::with_size("ff", 1, 1);
+        circuit
+            .measure(arvak_ir::QubitId(0), arvak_ir::ClbitId(0))
+            .unwrap();
+        circuit
+            .if_then(arvak_ir::Condition::bit(arvak_ir::ClbitId(0), true), |b| {
+                b.x(arvak_ir::QubitId(0))?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!backend.capabilities().supports_dynamic_circuits());
+        match backend.validate(&circuit, 10).await.unwrap() {
+            ValidationResult::Invalid { reasons } => assert!(
+                reasons.iter().any(|r| r.contains("dynamic circuits")),
+                "{reasons:?}"
+            ),
+            other => panic!("feed-forward must be rejected, got {other:?}"),
+        }
     }
 
     #[tokio::test]

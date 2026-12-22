@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::control_flow::{Condition, IfElse};
+use crate::error::IrResult;
 use crate::gate::{Gate, StandardGate};
 use crate::noise::{NoiseModel, NoiseRole};
 use crate::qubit::{ClbitId, QubitId};
@@ -40,6 +42,12 @@ pub enum InstructionKind {
         /// Semantic role: deficit (mitigate) or resource (preserve).
         role: NoiseRole,
     },
+    /// Classical feed-forward: `if (condition) { true_body } else { false_body }`.
+    ///
+    /// The enclosing [`Instruction`]'s `qubits`/`clbits` are the closure of
+    /// the bodies (see [`crate::control_flow`]). Build it with
+    /// [`Instruction::if_else`].
+    IfElse(Box<IfElse>),
 }
 
 /// A complete instruction with operands.
@@ -160,6 +168,68 @@ impl Instruction {
         Self::noise_channel(model, NoiseRole::Resource, qubit)
     }
 
+    /// Create an `if`/`else` block.
+    ///
+    /// The condition is normalized (a one-bit register becomes a bit
+    /// condition; a bit condition with only an `else` body is inverted) and the outer operands are computed from the bodies:
+    /// `qubits` is every qubit used in either body, `clbits` is the
+    /// condition bits plus every classical bit used in either body.
+    /// Fails if the condition is malformed, a body instruction is malformed
+    /// (gate arity, duplicate qubits), a body contains a shuttle, or nesting
+    /// exceeds [`crate::control_flow::MAX_BLOCK_DEPTH`].
+    pub fn if_else(
+        condition: Condition,
+        true_body: Vec<Instruction>,
+        false_body: Vec<Instruction>,
+    ) -> IrResult<Self> {
+        Self::from_if_else(IfElse::new(condition, true_body, false_body))
+    }
+
+    /// Wrap an [`IfElse`] into an instruction, computing its operands.
+    pub fn from_if_else(mut block: IfElse) -> IrResult<Self> {
+        block.condition = block.condition.normalized();
+        // Canonical form: `if (b == v) {} else { F }` is `if (b == !v) { F }`.
+        if block.true_body.is_empty() && !block.false_body.is_empty() {
+            if let Condition::Bit { clbit, value } = block.condition {
+                block.condition = Condition::Bit {
+                    clbit,
+                    value: !value,
+                };
+                std::mem::swap(&mut block.true_body, &mut block.false_body);
+            }
+        }
+        let inst = Self {
+            qubits: block.qubit_closure(),
+            clbits: block.clbit_closure(),
+            kind: InstructionKind::IfElse(Box::new(block)),
+        };
+        crate::control_flow::validate_structure(&inst, 0)?;
+        Ok(inst)
+    }
+
+    /// Check if this is an `if`/`else` block.
+    pub fn is_if_else(&self) -> bool {
+        matches!(self.kind, InstructionKind::IfElse(_))
+    }
+
+    /// Get the block if this is an `if`/`else` instruction.
+    pub fn as_if_else(&self) -> Option<&IfElse> {
+        match &self.kind {
+            InstructionKind::IfElse(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Every clbit this instruction may write: the measurement targets of
+    /// a `measure`, or of every measurement inside a block (recursively).
+    pub fn written_clbits(&self) -> Vec<ClbitId> {
+        match &self.kind {
+            InstructionKind::Measure => self.clbits.clone(),
+            InstructionKind::IfElse(b) => b.written_clbits(),
+            _ => vec![],
+        }
+    }
+
     /// Check if this is a noise channel instruction.
     pub fn is_noise_channel(&self) -> bool {
         matches!(self.kind, InstructionKind::NoiseChannel { .. })
@@ -230,6 +300,7 @@ impl Instruction {
                 NoiseRole::Deficit => "noise_deficit",
                 NoiseRole::Resource => "noise_resource",
             },
+            InstructionKind::IfElse(_) => "if_else",
         }
     }
 }
