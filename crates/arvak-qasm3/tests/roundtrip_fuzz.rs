@@ -568,7 +568,7 @@ fn qasm2_feed_forward_accepts_only_expressible_blocks() {
         let block = if expressible {
             let cond = Condition::register((0..nc as u32).map(ClbitId), rng.below(1 << nc) as u64)
                 .unwrap();
-            let body: Vec<_> = (0..1 + rng.below(3))
+            let body: Vec<_> = (0..=rng.below(3))
                 .map(|_| {
                     let g = gate(rng.below(16), &mut rng);
                     Instruction::gate(g, [QubitId(rng.below(n) as u32)])
