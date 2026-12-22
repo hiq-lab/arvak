@@ -128,6 +128,18 @@ fn rzz_angle_violation(gate: &arvak_ir::Gate) -> Option<String> {
     }
 }
 
+/// Collect the gates `inst` can execute, including both bodies of (nested)
+/// if/else blocks.
+fn collect_gates<'a>(inst: &'a arvak_ir::Instruction, gates: &mut Vec<&'a arvak_ir::Gate>) {
+    if let Some(block) = inst.as_if_else() {
+        for body_inst in block.true_body.iter().chain(&block.false_body) {
+            collect_gates(body_inst, gates);
+        }
+    } else if let Some(gate) = inst.as_gate() {
+        gates.push(gate);
+    }
+}
+
 /// Return a `Capabilities` built from the backend configuration fetched from the API.
 fn capabilities_from_real_info(target: &str, info: &BackendInfo) -> Capabilities {
     let num_qubits = u32::try_from(info.num_qubits).unwrap_or(133);
@@ -532,21 +544,23 @@ impl Backend for IbmBackend {
         let gate_set = &caps.gate_set;
         let is_eagle = gate_set.two_qubit.iter().any(|g| g == "ecr");
         let mut needs_transpilation = false;
+        let mut gates = Vec::new();
         for (_, inst) in circuit.dag().topological_ops() {
-            if let Some(gate) = inst.as_gate() {
-                let name = gate.name();
-                if let Some(reason) = rzz_angle_violation(gate) {
-                    reasons.push(reason);
+            collect_gates(inst, &mut gates);
+        }
+        for gate in gates {
+            let name = gate.name();
+            if let Some(reason) = rzz_angle_violation(gate) {
+                reasons.push(reason);
+                break;
+            }
+            if !gate_set.contains(name) {
+                // On Eagle, CZ/CX are not native but can be synthesised to ECR.
+                if is_eagle && (name == "cz" || name == "cx") {
+                    needs_transpilation = true;
+                } else {
+                    reasons.push(format!("Unsupported gate: {name}"));
                     break;
-                }
-                if !gate_set.contains(name) {
-                    // On Eagle, CZ/CX are not native but can be synthesised to ECR.
-                    if is_eagle && (name == "cz" || name == "cx") {
-                        needs_transpilation = true;
-                    } else {
-                        reasons.push(format!("Unsupported gate: {name}"));
-                        break;
-                    }
                 }
             }
         }
@@ -1123,6 +1137,47 @@ mod tests {
             backend.validate(&symbolic, 100).await.unwrap(),
             ValidationResult::Invalid { .. }
         ));
+    }
+
+    /// Regression: gates inside if/else bodies were not checked, so they only
+    /// failed on IBM's side after submission.
+    #[tokio::test]
+    async fn validate_checks_gates_inside_if_else() {
+        use arvak_ir::{ClbitId, Condition, Instruction, QubitId, StandardGate};
+
+        let config = BackendConfig::new("ibm").with_token("test-token");
+        let backend = IbmBackend::with_config(config).unwrap();
+        let cond = || Condition::bit(ClbitId(0), true);
+        let rzz = |theta: f64| {
+            Instruction::two_qubit_gate(StandardGate::RZZ(theta.into()), QubitId(0), QubitId(1))
+        };
+        let ccx = || Instruction::gate(StandardGate::CCX, [QubitId(0), QubitId(1), QubitId(2)]);
+        let x = || Instruction::single_qubit_gate(StandardGate::X, QubitId(1));
+        let nested = Instruction::if_else(cond(), vec![ccx()], vec![]).unwrap();
+
+        for (what, on_true, on_false, expected) in [
+            ("native gates", vec![x(), rzz(0.4)], vec![x()], None),
+            ("true body", vec![ccx()], vec![], Some("ccx")),
+            ("false body", vec![x()], vec![ccx()], Some("ccx")),
+            ("nested block", vec![nested], vec![], Some("ccx")),
+            ("rzz angle", vec![rzz(2.0)], vec![], Some("rzz(2)")),
+        ] {
+            let mut circuit = Circuit::with_size("ff", 3, 1);
+            circuit.measure(QubitId(0), ClbitId(0)).unwrap();
+            circuit
+                .append_if_else(arvak_ir::IfElse::new(cond(), on_true, on_false))
+                .unwrap();
+            match (expected, backend.validate(&circuit, 10).await.unwrap()) {
+                (None, ValidationResult::Valid) => {}
+                (Some(text), ValidationResult::Invalid { reasons }) => {
+                    assert!(
+                        reasons.iter().any(|r| r.contains(text)),
+                        "{what}: {reasons:?}"
+                    );
+                }
+                (_, other) => panic!("{what}: unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]

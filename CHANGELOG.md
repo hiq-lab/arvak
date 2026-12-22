@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- IBM: `validate()` now checks the gates inside if/else bodies, nested blocks
+  included. An unsupported gate or an `rzz` outside IBM's native range there
+  used to pass and could only fail after submission.
+
 ### Tests
 
 - `arvak-conformance`: 11 of the 12 adapters run the HAL Contract conformance
