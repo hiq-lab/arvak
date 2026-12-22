@@ -8,6 +8,7 @@
 **One Python API across eleven quantum platforms. Native Rust core, PyO3 bindings, framework converters for Qiskit / Cirq / Qrisp / PennyLane.**
 
 ```python
+# doc-test: skip  (needs IBM credentials)
 import arvak
 
 backend = arvak.backend_for("ibm_marrakesh")    # or "iqm_garnet", "sim", "ddsim", ...
@@ -18,6 +19,36 @@ print(result.counts)
 The HAL contract is the same regardless of vendor. Submit the same `Circuit` to a local simulator, a Heron r3 QPU, or a photonic dual-rail processor; the adapter handles auth, transpilation hand-off, status polling, and result decoding.
 
 See [CHANGELOG.md](CHANGELOG.md) for what shipped in the current release.
+
+## What's new in 3.0
+
+3.0 is a correctness release. Every framework integration is now tested against
+that framework's own simulator, and several 2.x results were wrong and are fixed
+(mid-circuit measurement, Cirq/PennyLane bit order, QDMI durations). Upgrading from
+2.x: read the [migration guide](docs/migration/3.0.0.md).
+
+- **Classical feed-forward (dynamic circuits):** `if`/`else` on measured bits or
+  registers, through the parser, the compiler (routing keeps the layout across
+  branches), the simulator and all four framework integrations.
+- **QECX import/export:** load QEC codes in Haiqu's QECX format, build
+  syndrome-extraction circuits, place them on hardware and export to Stim
+  (`pip install "arvak[qecx]"`).
+- **QDMI 1.4:** the loader, the exported Arvak device and the driver adapter follow the
+  QDMI 1.3/1.4 spec and are tested against the MQT DDSIM device.
+- **Qrisp 0.9**, Qiskit `if_test`, Cirq classical controls, PennyLane `qml.cond`.
+
+```python
+import arvak
+
+# Active reset: measure, then flip back if the qubit was 1
+qc = arvak.Circuit("reset", num_qubits=1, num_clbits=2)
+qc.x(0).measure(0, 0)
+with qc.if_test((0, 1)):
+    qc.x(0)
+qc.measure(0, 1)
+
+print(arvak.run_sim(qc, shots=100))  # {'01': 100}
+```
 
 ## Quick Install
 
@@ -100,6 +131,7 @@ Arvak is **not** a Qiskit/Cirq/Qrisp replacement. It's a thin Rust HAL that sits
 Arvak includes **Nathan**, a literature-grounded circuit analyser that pairs your circuit with relevant papers, suggests rewrites verified by MQT QCEC, and estimates fidelity using the DDSIM noise model. It targets the hardware advertised in `capabilities()` rather than a generic ideal device.
 
 ```python
+# doc-test: skip  (needs arvak[nathan] and the Nathan API)
 import arvak
 
 # Analyze a circuit for optimization opportunities
@@ -145,6 +177,7 @@ cargo run --release --bin arvak-grpc-server
 ### Quick Start
 
 ```python
+# doc-test: skip  (needs the arvak_grpc client from grpc-client/ and a running server)
 from arvak_grpc import ArvakClient
 
 # Connect to server
@@ -189,6 +222,7 @@ client.close()
 ### Async/Await API
 
 ```python
+# doc-test: skip  (needs the arvak_grpc client from grpc-client/ and a running server)
 from arvak_grpc import AsyncArvakClient
 import asyncio
 
@@ -216,6 +250,7 @@ asyncio.run(main())
 ### JobFuture Interface
 
 ```python
+# doc-test: skip  (needs the arvak_grpc client from grpc-client/ and a running server)
 from arvak_grpc import ArvakClient, as_completed
 
 client = ArvakClient("localhost:50051")
@@ -242,6 +277,7 @@ future.add_done_callback(on_complete)
 ### Retry & Circuit Breaker
 
 ```python
+# doc-test: skip  (needs the arvak_grpc client from grpc-client/ and a running server)
 from arvak_grpc import ResilientClient, RetryPolicy, CircuitBreakerConfig
 
 # Configure resilience
@@ -271,6 +307,7 @@ result = client.submit_and_wait(qasm, "simulator", shots=1000)
 ### Batch Operations
 
 ```python
+# doc-test: skip  (needs the arvak_grpc client from grpc-client/ and a running server)
 from arvak_grpc import BatchJobManager
 
 client = ArvakClient("localhost:50051")
@@ -297,6 +334,7 @@ print(f"Throughput: {result.jobs_per_second:.1f} jobs/s")
 ### Data Export & Analysis
 
 ```python
+# doc-test: skip  (needs the arvak_grpc client from grpc-client/ and a running server)
 from arvak_grpc import (
     ArvakClient,
     ResultExporter,
@@ -352,6 +390,7 @@ print(f"Cache hit rate: {cached_client.cache_stats()['l1']['hit_rate']:.2%}")
 ### Visualization
 
 ```python
+# doc-test: skip  (needs the arvak_grpc client from grpc-client/ and a running server)
 from arvak_grpc import Visualizer, ConvergenceAnalyzer
 
 # Plot measurement distribution
@@ -440,8 +479,12 @@ Arvak provides **deep, bidirectional integration** with major quantum frameworks
 |-----------|--------|-----------------|------------------|----------------|
 | **Qiskit** | ✅ | Backend (BackendV2) | ✅ To/From | `arvak[qiskit]` |
 | **Qrisp** | ✅ | Backend Client | ✅ To/From | `arvak[qrisp]` |
-| **Cirq** | ✅ | Sampler/Engine | ✅ To/From | `arvak[cirq]` |
+| **Cirq** | ✅ | Sampler | ✅ To/From | `arvak[cirq]` |
 | **PennyLane** | ✅ | Device | ✅ To/From | `arvak[pennylane]` |
+| **QECX** (Haiqu) | ✅ | — | ✅ Import/Export | `arvak[qecx]` |
+
+All four framework integrations convert classical feed-forward in both directions
+(Qiskit `if_test`, Cirq classical controls, PennyLane `qml.cond`, Qrisp `c_if`).
 
 ### Quick Integration Examples
 
@@ -481,6 +524,12 @@ print(result.get_counts())
 **Convert Between Frameworks:**
 ```python
 import arvak
+from qiskit import QuantumCircuit
+
+qiskit_circuit = QuantumCircuit(2, 2)
+qiskit_circuit.h(0)
+qiskit_circuit.cx(0, 1)
+qiskit_circuit.measure([0, 1], [0, 1])
 
 # Qiskit → Arvak → Cirq
 qiskit_int = arvak.get_integration('qiskit')
@@ -601,10 +650,8 @@ arvak/
 import arvak
 
 # Build a Bell state circuit
-circuit = arvak.Circuit(2)
-circuit.h(0)
-circuit.cx(0, 1)
-circuit.measure_all()
+circuit = arvak.Circuit("bell", num_qubits=2)
+circuit.h(0).cx(0, 1).measure_all()
 
 print(f"Qubits: {circuit.num_qubits}, Depth: {circuit.depth()}")
 
@@ -612,18 +659,23 @@ print(f"Qubits: {circuit.num_qubits}, Depth: {circuit.depth()}")
 qasm = arvak.to_qasm(circuit)
 print(qasm)
 
-# Compile for target hardware
-compiled = arvak.compile_circuit(
+# Run on the built-in simulator
+print(arvak.run_sim(circuit, shots=1000))
+
+# Compile for IQM hardware (native prx/cz) on a linear coupling map
+compiled = arvak.compile(
     circuit,
-    target="iqm",
-    optimization_level=2
+    coupling_map=arvak.CouplingMap.linear(5),
+    basis_gates=arvak.BasisGates.iqm(),
+    optimization_level=2,
 )
 ```
 
 ### Hamiltonian Simulation
 
 ```python
-from arvak.sim import PauliOp, HamiltonianTerm, Hamiltonian, TrotterEvolution, QDriftEvolution
+import arvak
+from arvak.sim import HamiltonianTerm, Hamiltonian, TrotterEvolution, QDriftEvolution
 
 # Transverse-field Ising: H = -ZZ - 0.5 XX
 h = Hamiltonian.from_terms([
@@ -632,11 +684,11 @@ h = Hamiltonian.from_terms([
 ])
 
 # Trotter-Suzuki product formula
-circuit = TrotterEvolution.new(h, t=1.0, n_steps=4).second_order()
+circuit = TrotterEvolution(h, t=1.0, n_steps=4).second_order()
 counts = arvak.run_sim(circuit, shots=1024)
 
 # QDrift (randomised)
-circuit = QDriftEvolution.new(h, t=1.0, n_samples=200).circuit(seed=42)
+circuit = QDriftEvolution(h, t=1.0, n_samples=200).circuit(seed=42)
 ```
 
 ### VQE — Ground-State Energy
@@ -668,11 +720,14 @@ print(f"Best cut: {result.solution}, cost: {result.cost:.4f}")
 ### Noise Threading
 
 ```python
-from qiskit_aer.noise import NoiseModel
-from arvak.optimize import VQESolver, NoisyBackend, HalBackend
+from qiskit_aer.noise import NoiseModel, depolarizing_error
+from arvak.optimize import VQESolver, SparsePauliOp, NoisyBackend, HalBackend
 
-noise = NoiseModel.from_backend(fake_backend)
-result = VQESolver(h, n_qubits=2, noise_model=noise).solve()
+noise = NoiseModel()
+noise.add_all_qubit_quantum_error(depolarizing_error(0.01, 2), ["cx"])
+
+h = SparsePauliOp([(-1.0, {0: "Z", 1: "Z"}), (-0.5, {0: "X", 1: "X"})])
+result = VQESolver(h, n_qubits=2, noise_model=noise, seed=0).solve()
 
 # Or wrap any backend manually
 backend = NoisyBackend(HalBackend.simulator(), noise)
@@ -1063,16 +1118,13 @@ fn main() -> anyhow::Result<()> {
 # Run all tests
 cargo test
 
-# Run integration tests (60+ tests)
+# Python tests (build the bindings first: maturin develop --release)
 cd crates/arvak-python
-pytest tests/
+pip install -e ".[qiskit,cirq,pennylane,qrisp,qecx]" pytest pytest-xdist hypothesis qiskit-aer
+pytest -n auto tests/
 
-# Run specific framework tests
-pytest tests/test_qiskit_integration.py
-pytest tests/test_registry.py  # 14 tests, 100% passing
-
-# Verify entire integration system
-python tests/verify_integration_system.py
+# One framework's oracle suite
+pytest -n auto tests/integrations/test_cirq_oracle.py
 ```
 
 ## Roadmap
